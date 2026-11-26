@@ -10,6 +10,8 @@ Wants=network-online.target
 Type=simple
 User=@RUN_USER@
 Environment=HOME=@RUN_HOME@
+# Web 参数页“保存并重启整车服务”通过这个固定名字调用 systemctl restart
+Environment=ORIGINBOT_SERVICE_NAME=originbot-delivery
 WorkingDirectory=@WORKSPACE@
 ExecStart=/bin/bash -c 'source @ROS_SETUP@ && [ -f /opt/tros/humble/setup.bash ] && source /opt/tros/humble/setup.bash; source @WS_SETUP@ && exec ros2 launch originbot_delivery delivery_bringup.launch.py'
 Restart=on-failure

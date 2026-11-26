@@ -37,9 +37,40 @@ from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
-from originbot_msgs.srv import CancelNavigation, NavigateToStation
+from originbot_msgs.msg import FleetEvent, FleetRobotState
+from originbot_msgs.srv import (
+    CancelNavigation,
+    ExecuteRoute,
+    ExtendPermit,
+    NavigateToStation,
+    SetFleetMode,
+)
 
-from .robot_identity import default_identity_path, load_identity
+
+def _load_fleet_identity():
+    """读取 Web 参数页生成的车队身份；环境变量优先。
+
+    delivery_bringup 启动时已经把 fleet.json 写进环境；单独执行
+    route.launch.py 调试时没有这层注入，因此在节点内再兜底读一次。
+    """
+    identity = {
+        "robot_id": os.environ.get("ROBOT_ID", ""),
+        "graph_version": os.environ.get("GRAPH_VERSION", ""),
+    }
+    path = os.environ.get(
+        "ORIGINBOT_FLEET_CONFIG",
+        os.path.expanduser("~/.originbot_delivery/config/generated/fleet.json"),
+    )
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return identity
+    if not identity["robot_id"]:
+        identity["robot_id"] = str(data.get("robot_id") or "")
+    if not identity["graph_version"]:
+        identity["graph_version"] = str(data.get("graph_version") or "")
+    return identity
 
 
 def wrap_angle(angle):
@@ -257,17 +288,15 @@ def _project_polyline(pts, x, y):
 def plan_route(graph, pose, station_name, on_ramp_max, nearest_node_max):
     """从位姿 pose 规划到 station_name 对应节点的路网路径。
 
-    返回 (points, start_desc, error, plan)：成功时 points 为世界系途经点序列
-    （首点为当前位姿），error 为空，plan 为将依次经过的节点/边标记序列
-    （形如 ["n5","n5->n2","n2","n2->n8","n8"]，供中心预占资源）；
-    失败时 points 为 None，error 给出原因，plan 为 []。
+    返回 (points, start_desc, error)：成功时 points 为世界系途经点序列
+    （首点为当前位姿），error 为空；失败时 points 为 None，error 给出原因。
     模块级纯函数，便于脱离 ROS 做单元测试。
     """
     if not graph.nodes:
-        return None, "", "路网为空，请先在 Web 端绘制路网", []
+        return None, "", "路网为空，请先在 Web 端绘制路网"
     goal_node_name, _ = graph.find_goal_node(station_name)
     if goal_node_name is None:
-        return None, "", f"路网中找不到目标节点 {station_name}", []
+        return None, "", f"路网中找不到目标节点 {station_name}"
 
     x, y, _ = pose
     proj = graph.project_onto_edges(x, y)
@@ -291,7 +320,7 @@ def plan_route(graph, pose, station_name, on_ramp_max, nearest_node_max):
         if dist > nearest_node_max:
             return None, "", (
                 f"当前位置距路网过远（最近节点 {name} 距离 {dist:.2f} 米，"
-                f"上限 {nearest_node_max:.2f} 米），请先手动把车挪到路网附近"), []
+                f"上限 {nearest_node_max:.2f} 米），请先手动把车挪到路网附近")
         sources.append((name, dist, [(node["x"], node["y"])]))
         start_desc = f"从最近节点 {name} 直线上车（{dist:.2f} 米）"
 
@@ -319,7 +348,7 @@ def plan_route(graph, pose, station_name, on_ramp_max, nearest_node_max):
                 heapq.heappush(heap, (nd, v))
 
     if goal_node_name not in dist:
-        return None, "", f"路网不连通：{station_name} 无法到达", []
+        return None, "", f"路网不连通：{station_name} 无法到达"
 
     # 还原节点序列对应的边序列
     edge_sequence = []
@@ -351,19 +380,8 @@ def plan_route(graph, pose, station_name, on_ramp_max, nearest_node_max):
         points.append((goal_node["x"], goal_node["y"]))
 
     if len(points) < 2:
-        return None, "", "规划结果为空", []
-
-    # 把还原出的边序列展开成 "节点 / a->b" 交替标记，供中心按序预占资源（§5.2 plan）
-    plan = []
-    if edge_sequence:
-        plan.append(edge_sequence[0][0])
-        for prev, cur, _idx in edge_sequence:
-            plan.append(f"{prev}->{cur}")
-            plan.append(cur)
-    else:
-        # 源节点即目标节点，无中间边
-        plan.append(goal_node_name)
-    return points, start_desc, "", plan
+        return None, "", "规划结果为空"
+    return points, start_desc, ""
 
 
 class RouteFollower(Node):
@@ -392,13 +410,13 @@ class RouteFollower(Node):
         self.declare_parameter("scan_stale_sec", 3.0)     # 激光数据过期则停车等待
         self.declare_parameter("on_ramp_max", 0.60)       # 距最近路网边的最大上车距离
         self.declare_parameter("nearest_node_max", 1.50)  # 无边上投影时距最近节点上限
+        self.declare_parameter("idle_node_max_dist", 1.0) # 空闲上报最近节点的最大距离
         self.declare_parameter("end_decel", 0.5)          # 到点前减速 m/s^2
-        # 控制权软门控：authority==debug（人工手动已接管）时本节点让出 /cmd_vel，
-        # 保持任务但不运动；回到 controlled 自动续走。缺省按 controlled，兼容无
-        # delivery_server/authority 发布者的旧部署（行为与今天一致）。
-        self.declare_parameter("authority_topic", "/delivery/authority")
-        self.declare_parameter("report_topic", "/route/report")
-        self.declare_parameter("report_rate", 2.0)        # 结构化遥测上报频率 Hz
+
+        identity = _load_fleet_identity()
+        self.declare_parameter("robot_id", identity["robot_id"])
+        self.declare_parameter("graph_version", identity["graph_version"])
+        self.declare_parameter("fleet_state_rate", 5.0)
 
         routes_file = self.get_parameter("routes_file").value
         if not routes_file:
@@ -427,7 +445,11 @@ class RouteFollower(Node):
         self.scan_stale_sec = float(self.get_parameter("scan_stale_sec").value)
         self.on_ramp_max = float(self.get_parameter("on_ramp_max").value)
         self.nearest_node_max = float(self.get_parameter("nearest_node_max").value)
+        self.idle_node_max_dist = float(
+            self.get_parameter("idle_node_max_dist").value)
         self.end_decel = float(self.get_parameter("end_decel").value)
+        self.robot_id = str(self.get_parameter("robot_id").value or "")
+        self.graph_version = str(self.get_parameter("graph_version").value or "")
 
         # ---------- 运行状态 ----------
         self.state_lock = threading.Lock()
@@ -439,20 +461,35 @@ class RouteFollower(Node):
         self.goal_yaw = 0.0
         self.path = None             # PolylinePath
         self.plan_pending = None     # (station_name,) TF 可用后补规划
-        self.plan = []               # 本次任务将依次经过的节点/边标记（供中心预占）
         self.cur_v = 0.0
         self.cur_w = 0.0
         self.blocked = False
-        self.blocked_reason = ""
         self.blocked_since = 0.0
         self.clear_since = 0.0
-        self.authority = "controlled"   # 由 /delivery/authority 更新；debug=人工已接管
-        self.yielded = False            # 是否正处于让出 /cmd_vel 状态
         self.last_status_text = ""
         self.last_status_time = 0.0
         self.last_progress_time = 0.0
         self.tf_fail_notified = False
         self.scan_fail_notified = False
+
+        # ---------- 车队模式状态 ----------
+        # LOCAL：Web 本地调试；FLEET：只接受中控任务；SAFE：停车等待人工。
+        self.fleet_mode = "LOCAL"
+        self.fleet_active = False
+        self.fleet_task_id = ""
+        self.fleet_kind = ""
+        self.fleet_phase = ""
+        self.fleet_goal = ""
+        self.fleet_nodes = []
+        self.fleet_node_s = []
+        self.fleet_node_index = 0
+        self.fleet_last_progress_s = 0.0
+        self.permit_index = 0
+        self.lease_until = 0.0
+        self.fleet_localized = False
+        self.fleet_last_pose = (0.0, 0.0, 0.0)
+        self.idle_node_last = ""      # 空闲节点上报的迟滞，避免两节点间抖动
+        self.fleet_blocked_reported = False
 
         self.latest_scan = None
         self.latest_scan_time = 0.0
@@ -470,31 +507,33 @@ class RouteFollower(Node):
         )
         self.path_pub = self.create_publisher(PathMsg, "/route/path", path_qos)
         self.status_pub = self.create_publisher(String, "/route/status", 10)
-        # 结构化上报（JSON），供未来车端 agent 直接转 MQTT 遥测；与 /route/status
-        # 的人类可读文本并行，见 docs/fleet-dispatch-design.md §5.2
-        self.report_pub = self.create_publisher(String, self.get_parameter("report_topic").value, 10)
+        self.fleet_state_pub = self.create_publisher(
+            FleetRobotState, "/route/fleet_state", 10)
+        self.fleet_event_pub = self.create_publisher(
+            FleetEvent, "/route/fleet_event", 50)
 
         self.create_subscription(
             LaserScan, self.get_parameter("scan_topic").value, self.scan_callback, 10)
-        self.create_subscription(
-            String, self.get_parameter("authority_topic").value,
-            self.authority_callback, path_qos)
         self.create_service(
             NavigateToStation, "/route/navigate", self.navigate_callback)
         self.create_service(
             CancelNavigation, "/route/cancel", self.cancel_callback)
+        self.create_service(
+            ExecuteRoute, "/delivery/fleet_task", self.fleet_task_callback)
+        self.create_service(
+            ExtendPermit, "/delivery/fleet_permit", self.permit_callback)
+        self.create_service(
+            SetFleetMode, "/delivery/fleet_mode", self.fleet_mode_callback)
 
         self.timer = self.create_timer(self.control_period, self.tick)
-        self.report_timer = self.create_timer(
-            1.0 / max(0.2, float(self.get_parameter("report_rate").value)),
-            self.publish_report)
-        self.robot_id = load_identity(
-            os.path.join(os.path.dirname(os.path.abspath(self.routes_file)),
-                         "robot_identity.json")).get("robot_id", "")
+        state_rate = max(1.0, float(self.get_parameter("fleet_state_rate").value))
+        self.fleet_state_timer = self.create_timer(
+            1.0 / state_rate, self.publish_fleet_state)
         self.get_logger().info(
-            f"路网跟随器就绪 robot_id={self.robot_id or '（未分配）'} "
-            f"路网文件 {self.routes_file}"
-            f"（节点 {len(self.graph.nodes)}，边 {len(self.graph.edges)}）")
+            f"路网跟随器就绪：路网文件 {self.routes_file}"
+            f"（节点 {len(self.graph.nodes)}，边 {len(self.graph.edges)}），"
+            f"robot_id={self.robot_id or '(未配置)'}，"
+            f"graph_version={self.graph_version or '(未配置)'}")
 
     # ================= ROS 回调 =================
 
@@ -502,53 +541,14 @@ class RouteFollower(Node):
         self.latest_scan = msg
         self.latest_scan_time = time.monotonic()
 
-    def authority_callback(self, msg):
-        value = (msg.data or "").strip().lower()
-        if value in ("controlled", "debug") and value != self.authority:
-            self.authority = value
-            if value == "debug":
-                self.get_logger().warning(
-                    "控制权切到 debug（人工接管），路网跟随器让出 /cmd_vel")
-            else:
-                self.get_logger().info("控制权回到 controlled，路网跟随器可继续")
-
-    def publish_report(self):
-        """结构化上报（JSON）：mode/blocked/plan/占用，供车端 agent 转 MQTT 遥测。"""
-        with self.state_lock:
-            state = self.state
-            goal_active = self.goal_active
-            goal = self.goal_name
-            blocked = self.blocked
-            blocked_reason = self.blocked_reason
-            waited = (time.monotonic() - self.blocked_since) if blocked else 0.0
-            plan = list(self.plan)
-            remaining = 0.0
-            if goal_active and self.path is not None:
-                pose = self._lookup_pose()
-                if pose is not None:
-                    s, _ = self.path.project(pose[0], pose[1])
-                    remaining = max(0.0, self.path.total - s)
-        report = {
-            "robot_id": self.robot_id,
-            "authority": self.authority,
-            "yielded": self.yielded,
-            "goal_active": goal_active,
-            "state": state,
-            "goal": goal,
-            "remaining_m": round(remaining, 3),
-            "plan": plan,
-            "blocked": {
-                "waiting": bool(blocked or self.yielded),
-                "reason": "manual_takeover" if self.yielded else blocked_reason,
-                "since_sec": round(waited, 1),
-            },
-        }
-        msg = String()
-        msg.data = json.dumps(report, ensure_ascii=False)
-        self.report_pub.publish(msg)
-
     def navigate_callback(self, request, response):
         station_name = (request.station_name or "").strip()
+        if self.fleet_mode != "LOCAL":
+            response.accepted = False
+            response.message = (
+                f"当前为 {self.fleet_mode} 模式，Web 本地导航已禁用；"
+                "请在中控操作，或先切回 LOCAL")
+            return response
         if not station_name:
             response.accepted = False
             response.message = "路网导航：站点名为空"
@@ -569,11 +569,8 @@ class RouteFollower(Node):
             self.goal_node_name = node_name
             self.goal_yaw = float(node.get("yaw", 0.0))
             self.path = None
-            self.plan = []
             self.plan_pending = True
             self.blocked = False
-            self.blocked_reason = ""
-            self.yielded = False
             self.cur_v = 0.0
             self.cur_w = 0.0
             self.tf_fail_notified = False
@@ -585,10 +582,15 @@ class RouteFollower(Node):
         return response
 
     def cancel_callback(self, request, response):
+        self._publish_zero()
+        if self.fleet_active:
+            self._fleet_abort("CANCELLED", "车队任务已取消", "IDLE")
+            response.success = True
+            response.message = "车队任务已取消"
+            return response
         with self.state_lock:
             was_active = self.goal_active
             self.cancel_requested = True
-        self._publish_zero()
         if was_active:
             self._set_state("CANCELLED")
             self._status("导航已取消（轨道路线）")
@@ -602,29 +604,394 @@ class RouteFollower(Node):
             response.message = "路网导航：当前没有导航任务"
         return response
 
+    # ================= 车队接入（中控） =================
+
+    def _fleet_limit_s(self):
+        """当前许可允许到达的最远弧长。"""
+        if self.path is None:
+            return 0.0
+        if not self.fleet_active or not self.fleet_node_s:
+            return self.path.total
+        index = int(clamp(self.permit_index, 0, len(self.fleet_node_s) - 1))
+        if index == len(self.fleet_node_s) - 1:
+            return self.path.total
+        return min(self.path.total, float(self.fleet_node_s[index]))
+
+    def _fleet_event(self, event, node="", edge="", detail="", index=-1):
+        msg = FleetEvent()
+        msg.robot_id = self.robot_id
+        msg.task_id = self.fleet_task_id
+        msg.event = str(event)
+        msg.node = str(node)
+        msg.edge = str(edge)
+        msg.detail = str(detail)
+        msg.index = int(index)
+        msg.stamp = self.get_clock().now().to_msg()
+        self.fleet_event_pub.publish(msg)
+
+    def _fleet_abort(self, event, message, next_state, set_mode_safe=False):
+        """停车并结束当前车队任务；事件先发，保证中控收到任务号。"""
+        node = ""
+        if self.fleet_nodes:
+            index = int(clamp(self.fleet_node_index, 0, len(self.fleet_nodes) - 1))
+            node = self.fleet_nodes[index]
+        self._publish_zero()
+        self._fleet_event(event, node=node, detail=message)
+        self._set_state(next_state)
+        self._status(message)
+        with self.state_lock:
+            self.goal_active = False
+            self.cancel_requested = False
+            self.path = None
+            self.fleet_active = False
+            self.lease_until = 0.0
+        self.fleet_task_id = ""
+        self.fleet_goal = ""
+        self.fleet_node_index = 0
+        if set_mode_safe:
+            self.fleet_mode = "SAFE"
+            self._status("已进入 SAFE 模式，等待人工处理")
+
+    def _finish_fleet_arrived(self):
+        node = self.fleet_nodes[-1] if self.fleet_nodes else ""
+        detail = self.fleet_goal or node
+        self._publish_zero()
+        self._fleet_event("ARRIVED", node=node, detail=detail,
+                          index=max(0, len(self.fleet_nodes) - 1))
+        self._set_state("DONE")
+        self._status(f"导航完成：已到达 {detail} 并完成朝向对准")
+        with self.state_lock:
+            self.goal_active = False
+            self.cancel_requested = False
+            self.path = None
+            self.fleet_active = False
+            self.lease_until = 0.0
+        self.fleet_task_id = ""
+        self.fleet_goal = ""
+
+    def _update_fleet_nodes(self, s):
+        """跨过节点时逐个上报 NODE_PASSED，中控据此释放已走过的边。"""
+        if not self.fleet_active or not self.fleet_nodes:
+            return
+        while (
+            self.fleet_node_index + 1 < len(self.fleet_nodes)
+            and s >= float(self.fleet_node_s[self.fleet_node_index + 1]) - 0.03
+        ):
+            prev_index = self.fleet_node_index
+            self.fleet_node_index += 1
+            index = self.fleet_node_index
+            edge = ""
+            if prev_index < len(self.fleet_nodes):
+                edge = f"{self.fleet_nodes[prev_index]}->{self.fleet_nodes[index]}"
+            self._fleet_event(
+                "NODE_PASSED", node=self.fleet_nodes[index], edge=edge,
+                detail=f"{self.fleet_nodes[index]} ({index})", index=index)
+
+    def fleet_task_callback(self, request, response):
+        if self.fleet_mode != "FLEET":
+            response.accepted = False
+            response.message = f"当前为 {self.fleet_mode} 模式，拒绝车队任务"
+            return response
+        if (
+            request.graph_version
+            and self.graph_version
+            and request.graph_version != self.graph_version
+        ):
+            response.accepted = False
+            response.message = (
+                f"地图/路网版本不一致：中控 {request.graph_version} / "
+                f"本车 {self.graph_version}")
+            return response
+        if self.fleet_active or self.goal_active:
+            response.accepted = False
+            response.message = "本车已有导航任务，拒绝新任务"
+            return response
+
+        nodes = [str(name).strip() for name in request.node_names if str(name).strip()]
+        if len(nodes) < 2:
+            response.accepted = False
+            response.message = "车队任务路径至少需要两个节点"
+            return response
+
+        if len(request.points_x) != len(request.points_y):
+            response.accepted = False
+            response.message = "points_x 与 points_y 长度不一致"
+            return response
+        points = [
+            (float(x), float(y))
+            for x, y in zip(request.points_x, request.points_y)
+        ]
+        if len(points) < 2:
+            # 兼容只给节点坐标、不给展开折线的中控
+            points = [
+                (float(x), float(y))
+                for x, y in zip(request.node_x, request.node_y)
+            ]
+        if len(points) < 2:
+            response.accepted = False
+            response.message = "车队任务缺少有效路径点"
+            return response
+        if any(not math.isfinite(v) for point in points for v in point):
+            response.accepted = False
+            response.message = "车队任务路径点包含非法数值"
+            return response
+
+        path = PolylinePath(points)
+        if path.total < 0.05:
+            response.accepted = False
+            response.message = "车队任务路径过短"
+            return response
+
+        node_s = [float(value) for value in request.node_s]
+        if len(node_s) == len(nodes) and any(
+            not math.isfinite(value) for value in node_s
+        ):
+            response.accepted = False
+            response.message = "node_s 包含非法数值"
+            return response
+        if len(node_s) != len(nodes):
+            node_x = [float(value) for value in request.node_x]
+            node_y = [float(value) for value in request.node_y]
+            if len(node_x) != len(nodes) or len(node_y) != len(nodes):
+                response.accepted = False
+                response.message = "节点数量与 node_s/node_x/node_y 不一致"
+                return response
+            node_s = [path.project(x, y)[0] for x, y in zip(node_x, node_y)]
+        for i in range(1, len(node_s)):
+            node_s[i] = max(node_s[i], node_s[i - 1])
+        node_s[0] = 0.0
+        node_s[-1] = path.total
+
+        permit_index = int(clamp(int(request.permit_index), 0, len(nodes) - 1))
+        lease_sec = float(request.lease_sec)
+        if not math.isfinite(lease_sec) or lease_sec <= 0.0:
+            response.accepted = False
+            response.message = "通行许可租约必须大于 0"
+            return response
+        lease_sec = min(lease_sec, 300.0)
+
+        self.graph.reload_if_changed()
+        goal_node = self.graph.nodes.get(nodes[-1])
+        if goal_node is not None:
+            goal_yaw = float(goal_node["yaw"])
+        else:
+            (ax, ay), (bx, by) = path.points[-2], path.points[-1]
+            goal_yaw = math.atan2(by - ay, bx - ax)
+
+        with self.state_lock:
+            self.cancel_requested = False
+            self.goal_active = True
+            self.state = "ROTATE"
+            self.goal_name = request.goal_station or nodes[-1]
+            self.goal_node_name = nodes[-1]
+            self.goal_yaw = goal_yaw
+            self.path = path
+            self.plan_pending = False
+            self.fleet_active = True
+            self.idle_node_last = ""   # 任务结束后按新位姿重新选最近节点
+            self.fleet_task_id = str(request.task_id or "")
+            self.fleet_kind = str(request.kind or "")
+            self.fleet_phase = str(request.phase or "")
+            self.fleet_goal = str(request.goal_station or nodes[-1])
+            self.fleet_nodes = nodes
+            self.fleet_node_s = node_s
+            self.fleet_node_index = 0
+            self.fleet_last_progress_s = 0.0
+            self.permit_index = permit_index
+            self.lease_until = time.monotonic() + lease_sec
+            self.blocked = False
+            self.blocked_since = 0.0
+            self.clear_since = 0.0
+            self.cur_v = 0.0
+            self.cur_w = 0.0
+            self.fleet_blocked_reported = False
+            self.tf_fail_notified = False
+            self.scan_fail_notified = False
+
+        self._publish_path_viz(path.points)
+        self._status(
+            f"车队任务 {self.fleet_task_id}：前往 {self.fleet_goal}，"
+            f"路径 {path.total:.2f} 米，许可到节点 {nodes[permit_index]}")
+        response.accepted = True
+        response.message = f"车队任务已受理：{self.fleet_task_id}"
+        return response
+
+    def permit_callback(self, request, response):
+        if not self.fleet_active:
+            response.success = False
+            response.message = "当前没有车队任务"
+            return response
+        if request.task_id and request.task_id != self.fleet_task_id:
+            response.success = False
+            response.message = "任务号不匹配，忽略过期许可"
+            return response
+        lease_sec = float(request.lease_sec)
+        if not math.isfinite(lease_sec) or lease_sec <= 0.0:
+            response.success = False
+            response.message = "通行许可租约必须大于 0"
+            return response
+        index = int(clamp(int(request.permit_index), 0, len(self.fleet_nodes) - 1))
+        with self.state_lock:
+            self.permit_index = max(self.permit_index, index)
+            self.lease_until = time.monotonic() + min(lease_sec, 300.0)
+            limit_s = self._fleet_limit_s()
+            if (
+                self.state == "WAIT_PERMIT"
+                and limit_s > self.fleet_last_progress_s + 0.02
+            ):
+                self.state = "DRIVE"
+                self._status(
+                    f"通行许可已延长到节点 {self.fleet_nodes[self.permit_index]}，继续行驶")
+        response.success = True
+        response.message = f"许可已延长到下标 {self.permit_index}"
+        return response
+
+    def fleet_mode_callback(self, request, response):
+        mode = str(request.mode or "").strip().upper()
+        if mode not in ("LOCAL", "FLEET", "SAFE"):
+            response.success = False
+            response.message = f"未知模式：{request.mode}（支持 LOCAL / FLEET / SAFE）"
+            return response
+        if (
+            request.robot_id
+            and self.robot_id
+            and request.robot_id != self.robot_id
+        ):
+            response.success = False
+            response.message = (
+                f"小车 ID 不匹配：中控 {request.robot_id} / 本车 {self.robot_id}")
+            return response
+        if request.graph_version:
+            if (
+                self.graph_version
+                and request.graph_version != self.graph_version
+            ):
+                if self.fleet_active:
+                    self._fleet_abort(
+                        "CANCELLED", "地图/路网版本不一致，已停车", "SAFE")
+                else:
+                    self._set_state("SAFE")
+                self.fleet_mode = "SAFE"
+                response.success = False
+                response.message = (
+                    f"地图/路网版本不一致：中控 {request.graph_version} / "
+                    f"本车 {self.graph_version}")
+                return response
+            if not self.graph_version:
+                self.graph_version = request.graph_version
+        if request.map_yaml or request.routes_file or request.stations_file:
+            self.get_logger().warning(
+                "SetFleetMode 携带了地图/路网文件路径；车端不做热切换，"
+                "请通过部署流程统一更新文件")
+
+        if mode == "FLEET":
+            # 切到车队模式时，先把本地 Web 导航停掉，避免两个执行器抢 /cmd_vel
+            if self.goal_active and not self.fleet_active:
+                self._publish_zero()
+                with self.state_lock:
+                    self.goal_active = False
+                    self.cancel_requested = False
+                    self.path = None
+            with self.state_lock:
+                self.fleet_mode = "FLEET"
+                if not self.fleet_active:
+                    self.state = "IDLE"
+                    self.cancel_requested = False
+            self._status("已切换到 FLEET 模式，等待中控派单")
+        elif mode == "LOCAL":
+            if self.fleet_active:
+                self._fleet_abort("CANCELLED", "人工接管，车队任务已取消", "IDLE")
+            with self.state_lock:
+                self.fleet_mode = "LOCAL"
+                if not self.fleet_active:
+                    self.state = "IDLE"
+            self._status("已切换到 LOCAL 模式，Web 本地导航可用")
+        else:  # SAFE
+            if self.fleet_active:
+                self._fleet_abort("CANCELLED", "已切换 SAFE，任务取消并停车", "SAFE")
+            else:
+                self._publish_zero()
+                self._set_state("SAFE")
+            self.fleet_mode = "SAFE"
+            self._status("已切换到 SAFE 模式，停车等待人工处理")
+
+        response.success = True
+        response.message = f"模式已切换为 {self.fleet_mode}"
+        return response
+
+    def publish_fleet_state(self):
+        pose = self._lookup_pose()
+        if pose is None:
+            self.fleet_localized = False
+        else:
+            self.fleet_localized = True
+            self.fleet_last_pose = pose
+
+        msg = FleetRobotState()
+        msg.robot_id = self.robot_id
+        msg.mode = self.fleet_mode
+        msg.nav_state = self.state
+        msg.task_id = self.fleet_task_id
+        msg.goal_station = self.fleet_goal
+        msg.graph_version = self.graph_version
+        node_distance = 0.0
+        if self.fleet_active and self.fleet_nodes:
+            index = int(clamp(self.fleet_node_index, 0, len(self.fleet_nodes) - 1))
+            msg.current_node = self.fleet_nodes[index]
+            msg.node_source = "TASK"
+            node = self.graph.nodes.get(msg.current_node)
+            if node is not None:
+                node_distance = math.hypot(
+                    node["x"] - self.fleet_last_pose[0],
+                    node["y"] - self.fleet_last_pose[1])
+            if index + 1 < len(self.fleet_nodes):
+                msg.current_edge = [
+                    self.fleet_nodes[index], self.fleet_nodes[index + 1]]
+        elif self.fleet_localized:
+            # 空闲（含 LOCAL/SAFE）时按当前位姿上报最近节点。中控只在
+            # FLEET 且无任务时采纳，用于人工挪车/重新定位后恢复位置。
+            node_name, node_distance = self._idle_nearest_node(self.fleet_last_pose)
+            if node_name:
+                msg.current_node = node_name
+                msg.node_source = "NEAREST"
+        msg.node_distance = float(node_distance)
+        msg.pose_x = float(self.fleet_last_pose[0])
+        msg.pose_y = float(self.fleet_last_pose[1])
+        msg.pose_yaw = float(self.fleet_last_pose[2])
+        msg.progress_s = float(self.fleet_last_progress_s)
+        msg.path_length = float(self.path.total if self.path is not None else 0.0)
+        msg.node_index = int(self.fleet_node_index)
+        msg.permit_index = int(self.permit_index)
+        msg.localized = bool(self.fleet_localized)
+        msg.lease_valid = bool(
+            (not self.fleet_active) or time.monotonic() <= self.lease_until)
+        msg.battery_voltage = 0.0  # 由 agent 用 /originbot_status 补真实电压
+        if self.blocked and self.blocked_since > 0.0:
+            msg.blocked_sec = float(time.monotonic() - self.blocked_since)
+        msg.stamp = self.get_clock().now().to_msg()
+        self.fleet_state_pub.publish(msg)
+
     # ================= 主循环 =================
 
     def tick(self):
+        now = time.monotonic()
+        # 租约看门狗：中控失联/暂停后，最迟在 lease_sec 到点时停车。
+        # 这是防止"中控挂了机器人还继续跑"的最后一道车端保险。
+        if self.fleet_active and now > self.lease_until:
+            self._fleet_abort(
+                "LEASE_LOST", "通行许可租约过期，已停车等待人工处理",
+                "SAFE", set_mode_safe=True)
+            return
+        if self.fleet_active and self.fleet_mode != "FLEET":
+            self._fleet_abort(
+                "CANCELLED", "已退出 FLEET 模式，任务取消并停车",
+                "IDLE" if self.fleet_mode == "LOCAL" else "SAFE")
+            return
         if not self.goal_active:
-            self.yielded = False
             return
         if self.cancel_requested:
             self._finish("CANCELLED", "导航已取消（轨道路线）")
             return
-
-        # 控制权软门控：人工接管（debug）时让出 /cmd_vel，保持任务但不运动。
-        # 回到 controlled 后自动从当前状态续走（不重复起步转向）。
-        if self.authority == "debug":
-            if not self.yielded:
-                self.yielded = True
-                self._status("路网导航：人工已接管（debug），暂停沿路网行驶，让出速度控制权")
-            self._publish_zero()
-            return
-        if self.yielded:
-            self.yielded = False
-            self.blocked = False
-            self.clear_since = 0.0
-            self._status(f"路网导航：控制权回到受控，继续前往 {self.goal_name}")
 
         pose = self._lookup_pose()
         if pose is None:
@@ -632,7 +999,11 @@ class RouteFollower(Node):
             if not self.tf_fail_notified:
                 self.tf_fail_notified = True
                 self._status("路网导航：未获取到定位 TF，停车等待定位恢复")
+                if self.fleet_active:
+                    self._fleet_event("BLOCKED", detail="tf_lost")
             return
+        if self.tf_fail_notified and self.fleet_active:
+            self._fleet_event("BLOCKED_CLEARED", detail="tf_restored")
         self.tf_fail_notified = False
 
         # 延迟规划：受理时 TF 可能尚未就绪
@@ -658,10 +1029,13 @@ class RouteFollower(Node):
             if not self.scan_fail_notified:
                 self.scan_fail_notified = True
                 self._status("路网导航：激光数据缺失，停车等待雷达恢复")
+                if self.fleet_active:
+                    self._fleet_event("BLOCKED", detail="scan_lost")
             return
+        if self.scan_fail_notified and self.fleet_active:
+            self._fleet_event("BLOCKED_CLEARED", detail="scan_restored")
         self.scan_fail_notified = False
 
-        now = time.monotonic()
         state = self.state
         # 起步转向（ROTATE）与到站对准（ALIGN）阶段放行原地旋转：
         # 掉头/到站贴墙场景下车头贴近障碍时，停车等待将永远无法完成对准；
@@ -670,9 +1044,10 @@ class RouteFollower(Node):
             if not self.blocked:
                 self.blocked = True
                 self.blocked_since = now
-                self.blocked_reason = "obstacle"
                 self._status(
                     f"路网导航：前方 {front_distance:.2f} 米处有障碍，停车等待消除（无限等待）")
+                if self.fleet_active:
+                    self._fleet_event("BLOCKED", detail=f"obstacle {front_distance:.2f}m")
             elif now - self.last_status_time >= 15.0:
                 self._status(
                     f"路网导航：仍在等待障碍消除（已等待 {now - self.blocked_since:.0f} 秒）")
@@ -691,9 +1066,10 @@ class RouteFollower(Node):
                 self.clear_since = now
             elif now - self.clear_since >= self.resume_clear_sec:
                 self.blocked = False
-                self.blocked_reason = ""
                 self.clear_since = 0.0
                 self._status(f"路网导航：障碍已消除，继续前往 {self.goal_name}")
+                if self.fleet_active:
+                    self._fleet_event("BLOCKED_CLEARED", detail="obstacle cleared")
             else:
                 # 畅通时间不足，保持暂停防抖
                 self._ramp_and_publish(0.0, 0.0)
@@ -707,7 +1083,24 @@ class RouteFollower(Node):
         if state == "ROTATE":
             # 起步前先对准第一段路径方向
             s_robot, _ = self.path.project(x, y)
-            target = self.path.point_at(s_robot + min(self.lookahead, self.path.total))
+            limit_s = self._fleet_limit_s()
+            if (
+                self.fleet_active
+                and self.permit_index < len(self.fleet_nodes) - 1
+                and s_robot >= limit_s - 0.03
+            ):
+                self._set_state("WAIT_PERMIT")
+                self._ramp_and_publish(0.0, 0.0)
+                self._fleet_event(
+                    "WAITING_PERMIT", node=self.fleet_nodes[self.permit_index],
+                    detail=f"permit_index={self.permit_index}",
+                    index=self.permit_index)
+                self._status(
+                    f"路网导航：许可只到节点 {self.fleet_nodes[self.permit_index]}，"
+                    "原地等待中控延长")
+                return
+            target = self.path.point_at(
+                min(s_robot + self.lookahead, limit_s))
             alpha = wrap_angle(math.atan2(target[1] - y, target[0] - x) - yaw)
             if abs(alpha) < 0.35 or self.path.total < 0.05:
                 self._set_state("DRIVE")
@@ -715,16 +1108,57 @@ class RouteFollower(Node):
             self._ramp_and_publish(0.0, clamp(2.0 * alpha, -self.max_vel_theta, self.max_vel_theta))
             return
 
+        if state == "WAIT_PERMIT":
+            # 正常由 permit_callback 推进；这里兜底检查，避免漏消息后卡死
+            if (
+                self.fleet_active
+                and self._fleet_limit_s() > self.fleet_last_progress_s + 0.02
+            ):
+                self._set_state("DRIVE")
+            else:
+                self._ramp_and_publish(0.0, 0.0)
+            return
+
         if state == "DRIVE":
             s_robot, _ = self.path.project(x, y)
-            remaining = self.path.total - s_robot
-            if remaining <= self.goal_xy_tolerance:
-                self._set_state("ALIGN")
-                self._status("路网导航：已到点，开始朝向对准")
+            self.fleet_last_progress_s = s_robot
+            self._update_fleet_nodes(s_robot)
+
+            limit_s = self._fleet_limit_s()
+            if (
+                self.fleet_active
+                and self.permit_index < len(self.fleet_nodes) - 1
+                and s_robot >= limit_s - 0.03
+            ):
+                if self.state != "WAIT_PERMIT":
+                    self._set_state("WAIT_PERMIT")
+                    self._ramp_and_publish(0.0, 0.0)
+                    self._status(
+                        f"路网导航：到达许可边界 {self.fleet_nodes[self.permit_index]}，"
+                        "等待中控延长通行许可")
+                    self._fleet_event(
+                        "WAITING_PERMIT", node=self.fleet_nodes[self.permit_index],
+                        detail=f"permit_index={self.permit_index}",
+                        index=self.permit_index)
+                else:
+                    self._ramp_and_publish(0.0, 0.0)
                 return
-            # 目标点：沿路径向前 lookahead（到终点时收缩）
+
+            remaining = max(0.0, limit_s - s_robot)
+            if remaining <= self.goal_xy_tolerance:
+                if (
+                    not self.fleet_active
+                    or self.permit_index >= len(self.fleet_nodes) - 1
+                ):
+                    self._set_state("ALIGN")
+                    self._status("路网导航：已到点，开始朝向对准")
+                else:
+                    self._set_state("WAIT_PERMIT")
+                    self._ramp_and_publish(0.0, 0.0)
+                return
+            # 目标点：沿路径向前 lookahead，且绝不越过许可边界
             ld = min(self.lookahead, max(0.08, remaining))
-            target = self.path.point_at(s_robot + ld)
+            target = self.path.point_at(min(s_robot + ld, limit_s))
             alpha = wrap_angle(math.atan2(target[1] - y, target[0] - x) - yaw)
 
             if abs(alpha) > self.rotate_threshold and remaining > self.lookahead:
@@ -744,7 +1178,7 @@ class RouteFollower(Node):
                     # 蠕动，操作者感受为"一卡一卡"。硬停车由 stop_distance 的
                     # BLOCKED 分支负责，这里保底 35% 巡航速度保证走动连贯。
                     v_target *= max(0.35, scale)
-                # 到点前减速
+                # 到点前减速（终点或 permit 边界都按同一斜率收速）
                 v_target = min(
                     v_target,
                     math.sqrt(2.0 * self.end_decel * max(0.0, remaining - 0.02)) + 0.02)
@@ -764,7 +1198,10 @@ class RouteFollower(Node):
         if state == "ALIGN":
             dyaw = wrap_angle(self.goal_yaw - yaw)
             if abs(dyaw) <= self.goal_yaw_tolerance:
-                self._finish("DONE", f"导航完成：已到达 {self.goal_name} 并完成朝向对准")
+                if self.fleet_active:
+                    self._finish_fleet_arrived()
+                else:
+                    self._finish("DONE", f"导航完成：已到达 {self.goal_name} 并完成朝向对准")
                 return
             self._ramp_and_publish(
                 0.0, clamp(1.5 * dyaw, -self.align_yaw_speed, self.align_yaw_speed))
@@ -776,15 +1213,14 @@ class RouteFollower(Node):
     # ================= 规划 =================
 
     def _plan(self, pose):
-        """从当前位姿规划到目标节点的路网路径。成功后填充 self.path / self.plan。"""
+        """从当前位姿规划到目标节点的路网路径。成功后填充 self.path。"""
         self.graph.reload_if_changed()
-        points, start_desc, error, plan = plan_route(
+        points, start_desc, error = plan_route(
             self.graph, pose, self.goal_name,
             self.on_ramp_max, self.nearest_node_max)
         if points is None:
             return False, error
         self.path = PolylinePath(points)
-        self.plan = plan
         self.get_logger().info(
             f"路网导航规划完成：{self.goal_name}，{self.path.total:.2f} 米，{start_desc}")
         return True, ""
@@ -800,6 +1236,33 @@ class RouteFollower(Node):
         t = transform.transform.translation
         yaw = yaw_from_quaternion(transform.transform.rotation)
         return (t.x, t.y, yaw)
+
+    def _idle_nearest_node(self, pose):
+        """空闲时把位姿投影到最近路网节点，供中控恢复本车位置。
+
+        超过 idle_node_max_dist 视为不在节点上，返回空节点名，避免车停在
+        通道中间时中控误以为它占着某个站点。返回 (节点名, 距离)。
+        """
+        best_name = ""
+        best_dist = float("inf")
+        for name, node in self.graph.nodes.items():
+            dist = math.hypot(node["x"] - pose[0], node["y"] - pose[1])
+            if dist < best_dist:
+                best_dist = dist
+                best_name = name
+        if not best_name or best_dist > self.idle_node_max_dist:
+            return "", (best_dist if best_name else 0.0)
+        # 迟滞：停在两个节点中间时，只有新节点明显更近才切换，
+        # 避免定位噪声让中控每 0.2 秒改一次占用。
+        previous = self.graph.nodes.get(self.idle_node_last)
+        if previous is not None:
+            previous_dist = math.hypot(
+                previous["x"] - pose[0], previous["y"] - pose[1])
+            if (previous_dist <= self.idle_node_max_dist
+                    and best_dist >= previous_dist - 0.20):
+                return self.idle_node_last, previous_dist
+        self.idle_node_last = best_name
+        return best_name, best_dist
 
     def _front_obstacle_distance(self):
         """前向扇区内最近障碍距离；扇区畅通返回 inf；无帧数据返回 None。"""
@@ -854,6 +1317,13 @@ class RouteFollower(Node):
             self.state = state
 
     def _finish(self, state, message):
+        if self.fleet_active:
+            event = "FAILED" if state == "FAILED" else "CANCELLED"
+            self._fleet_abort(
+                event, message,
+                "SAFE" if state == "FAILED" else "IDLE",
+                set_mode_safe=(state == "FAILED"))
+            return
         self._publish_zero()
         self._set_state(state)
         self._status(message)
@@ -861,10 +1331,6 @@ class RouteFollower(Node):
             self.goal_active = False
             self.cancel_requested = False
             self.path = None
-            self.plan = []
-            self.blocked = False
-            self.blocked_reason = ""
-            self.yielded = False
 
     def _status(self, text):
         msg = String()

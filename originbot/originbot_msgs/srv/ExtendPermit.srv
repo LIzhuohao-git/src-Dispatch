@@ -1,0 +1,7 @@
+# 延长当前任务的通行许可，并刷新租约。
+string task_id
+int32 permit_index
+float64 lease_sec
+---
+bool success
+string message

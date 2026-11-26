@@ -7,7 +7,6 @@ const state = {
   stations: [],
   markers: [],
   manualMode: false,
-  authority: "controlled",           // /delivery/authority：controlled=受控 / debug=人工接管
   pressedKeys: new Set(),
   controlMode: "keyboard",              // 手动控制输入方式：keyboard / joystick
   joystick: { active: false, x: 0, y: 0 }, // 遥杆归一化偏移：x 右+，y 下+
@@ -28,6 +27,8 @@ const state = {
   routeGraph: { nodes: [], edges: [] }, // 路网（拓扑 Graph），轨道路线导航用
   routeEditMode: null, // null / "add" / "link" / "delete"：画布路网编辑模式
   routeLinkSource: null, // 连线模式已选中的第一个节点名
+  fleetMode: "LOCAL",  // route_follower 的模式：LOCAL/FLEET/SAFE
+  fleetTaskId: "",     // 当前车队任务号（FLEET 模式）
 };
 
 const statusLog = document.getElementById("status-log");
@@ -219,17 +220,6 @@ function connect() {
 }
 
 function subscribeToTopics() {
-  // 控制权徽标：latched 话题，连上即拿到当前值，受控时提示手动模式会接管
-  const authorityTopic = new ROSLIB.Topic({
-    ros: state.ros,
-    name: "/delivery/authority",
-    messageType: "std_msgs/msg/String",
-  });
-  authorityTopic.subscribe((message) => {
-    state.authority = message.data;
-    updateAuthorityBadge();
-  });
-
   const mapTopic = new ROSLIB.Topic({
     ros: state.ros,
     name: "/map",
@@ -248,6 +238,27 @@ function subscribeToTopics() {
     state.map = message;
     if (geometryChanged) fitMapView(false);
     drawMap();
+  });
+
+  // 车队模式互锁：FLEET/SAFE 下禁用 Web 本地导航与手动遥控，
+  // 避免操作员和中控同时写 /cmd_vel。
+  const fleetStateTopic = new ROSLIB.Topic({
+    ros: state.ros,
+    name: "/route/fleet_state",
+    messageType: "originbot_msgs/msg/FleetRobotState",
+  });
+  fleetStateTopic.subscribe((message) => {
+    const previous = state.fleetMode;
+    state.fleetMode = message.mode || "LOCAL";
+    state.fleetTaskId = message.task_id || "";
+    if (previous !== state.fleetMode) {
+      applyFleetModeUi();
+      log(
+        state.fleetMode === "FLEET"
+          ? "小车已进入车队模式：Web 本地导航/手动控制已锁定"
+          : `小车已切换到 ${state.fleetMode} 模式`,
+      );
+    }
   });
 
   const poseTopic = new ROSLIB.Topic({
@@ -746,28 +757,6 @@ function publishCmdVel(linearX, angularZ) {
   });
 }
 
-function updateAuthorityBadge() {
-  const badge = document.getElementById("authority-badge");
-  if (!badge) return;
-  const controlled = state.authority === "controlled";
-  badge.textContent = controlled ? "控制权：受控" : "控制权：人工接管";
-  badge.className = `badge ${controlled ? "online" : "offline"}`;
-}
-
-async function requestAuthority(value) {
-  // best-effort：无 delivery_server 或旧后端未实现该服务时忽略，不阻塞手动流程
-  if (!state.connected) return;
-  try {
-    await callService("/delivery/set_authority", "originbot_msgs/srv/SetAuthority", {
-      authority: value,
-    });
-    state.authority = value;
-    updateAuthorityBadge();
-  } catch (error) {
-    log(`设置控制权(${value})未执行：${error.message || error}`);
-  }
-}
-
 function stopManualTimer() {
   if (manualTimer) {
     clearInterval(manualTimer);
@@ -783,16 +772,30 @@ function updateManualState() {
   button.textContent = state.manualMode ? "退出手动模式" : "进入手动模式";
 }
 
+function applyFleetModeUi() {
+  const locked = state.fleetMode !== "LOCAL";
+  const navigateButton = document.getElementById("navigate");
+  const manualButton = document.getElementById("manual-mode");
+  if (navigateButton) {
+    navigateButton.disabled = locked;
+    navigateButton.title = locked ? "车队模式下由中控派单" : "";
+  }
+  if (manualButton) {
+    manualButton.disabled = locked;
+    manualButton.title = locked ? "车队模式下禁止手动遥控" : "";
+  }
+  if (locked && state.manualMode) {
+    disableManualControl();
+  }
+}
+
 function disableManualControl() {
-  const wasManual = state.manualMode;
   state.manualMode = false;
   state.pressedKeys.clear();
   resetJoystick();
   stopManualTimer();
   publishCmdVel(0, 0);
   updateManualState();
-  // 退出手动 → 交还控制权，route_follower 恢复沿路网行驶（仅此前确实在手动时）
-  if (wasManual) requestAuthority("controlled");
 }
 
 async function enableManualControl() {
@@ -800,10 +803,12 @@ async function enableManualControl() {
     log("请先连接 ROS 服务");
     return;
   }
+  if (state.fleetMode !== "LOCAL") {
+    log(`小车处于 ${state.fleetMode} 模式，禁止手动遥控；请先在中控人工接管`);
+    return;
+  }
   state.manualMode = true;
   updateManualState();
-  // 进入手动 = 人工接管：先申请 debug 控制权，让 route_follower 让出 /cmd_vel
-  await requestAuthority("debug");
   try {
     await callService(
       "/delivery/cancel_navigation",
@@ -1869,6 +1874,10 @@ document.getElementById("marker-form").addEventListener("submit", async (event) 
 });
 
 document.getElementById("navigate").addEventListener("click", async () => {
+  if (state.fleetMode !== "LOCAL") {
+    log(`小车处于 ${state.fleetMode} 模式，Web 本地导航已锁定；请在中控派单`);
+    return;
+  }
   const stationName = document.getElementById("station-select").value;
   if (!stationName) return;
   if (document.getElementById("nav-mode").value === "route" && !state.routeGraph.nodes.length) {
@@ -1924,7 +1933,7 @@ document.getElementById("navigate").addEventListener("click", async () => {
     state.navigationTarget = null;
     updateLocalizationStatus();
   } finally {
-    button.disabled = false;
+    button.disabled = state.fleetMode !== "LOCAL";
   }
 });
 

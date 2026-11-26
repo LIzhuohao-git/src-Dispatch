@@ -18,10 +18,16 @@ endif()
 # dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 
 # 这里声明所有 msg/srv 文件
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/OriginbotStatus.msg"
+  "msg/FleetEvent.msg"
+  "msg/FleetRobotState.msg"
+  "srv/ExecuteRoute.srv"
+  "srv/ExtendPermit.srv"
+  "srv/SetFleetMode.srv"
   "srv/CancelNavigation.srv"
   "srv/ControlSystem.srv"
   "srv/MapFile.srv"
@@ -33,10 +39,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ParamsEntry.srv"
   "srv/RouteGraph.srv"
   "srv/SaveMap.srv"
-  "srv/SetAuthority.srv"
   "srv/SetPose.srv"
   "srv/SetInt32.srv"
   "srv/StationEntry.srv"
+  DEPENDENCIES builtin_interfaces
 )
 
 # 这一行必须加，否则外部包（比如 originbot_base）找不到生成的 .hpp

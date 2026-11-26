@@ -701,6 +701,11 @@ td button { height: 30px; padding: 0 8px; }
   flex-shrink: 0;
 }
 
+.param-row input[type="text"] {
+  width: 260px;
+  flex-shrink: 0;
+}
+
 .param-row select {
   flex-shrink: 0;
   min-width: 150px;
@@ -809,6 +814,7 @@ td button { height: 30px; padding: 0 8px; }
 @media (max-width: 900px) {
   .params-grid { grid-template-columns: 1fr; }
   .param-row { flex-wrap: wrap; }
-  .param-row input[type="number"] { width: 100%; text-align: left; }
+  .param-row input[type="number"],
+  .param-row input[type="text"] { width: 100%; text-align: left; }
   .param-row select { width: 100%; }
 }

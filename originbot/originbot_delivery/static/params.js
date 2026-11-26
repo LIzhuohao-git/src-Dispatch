@@ -15,6 +15,7 @@ const PARAMS_TYPE = "originbot_msgs/srv/ParamsEntry";
 
 // 参数组 → 受影响的 ROS 子系统（数组 = 需要依次重启的子系统，与控制台"系统"面板一致）
 const RESTART_TARGET = {
+  fleet: ["stack"],
   lidar: ["base"],
   imu: ["base"],
   camera: ["aruco"],
@@ -27,6 +28,7 @@ const RESTART_TARGET = {
   route: ["route"],
 };
 const RESTART_LABEL = {
+  stack: "整车服务",
   base: "底盘（雷达/IMU）",
   aruco: "ArUco 定位",
   mapping: "建图",
@@ -35,6 +37,7 @@ const RESTART_LABEL = {
   route: "路网跟随器",
 };
 const RESTART_WARN = {
+  fleet: "将重启整车 ROS 服务（包括 Web/rosbridge）。ROS_DOMAIN_ID 改变后页面会断开，约 10 秒后刷新。确认继续？",
   lidar: "将重启底盘，正在进行的建图/导航会中断，确认继续？",
   imu: "将重启底盘，正在进行的建图/导航会中断，确认继续？",
   camera: "将重启 ArUco 定位子系统，确认继续？（ArUco 未启动时仅保存）",
@@ -120,6 +123,25 @@ async function resetSection(sectionId) {
 async function restartSubsystemFor(sectionId) {
   const targets = RESTART_TARGET[sectionId] || [];
   if (!targets.length) return;
+  if (targets.includes("stack")) {
+    // ROS_DOMAIN_ID 是启动期环境变量，只能整栈重启；不走 ROS 服务，
+    // 因为重启后 rosbridge 会切域，旧连接必然断开。
+    log("正在重启整车服务（Web/rosbridge 会短暂断开）...");
+    try {
+      const response = await fetch("/api/fleet/restart", {
+        method: "POST",
+        cache: "no-store",
+        keepalive: true,
+        headers: { "X-Fleet-Action": "restart" },
+      });
+      const result = await response.json().catch(() => ({}));
+      log(result.message || `重启请求已发送（HTTP ${response.status}）`);
+    } catch (error) {
+      // 服务被重启时连接断开是正常现象，不再当成失败刷屏
+      log("整车服务重启中，请约 10 秒后刷新页面");
+    }
+    return;
+  }
   // 两阶段重启：先按依赖反序全部停止，再按依赖顺序拉起。
   // 这样像 EKF 开关这种"TF 发布方切换"的联动参数不会出现新旧发布方并存。
   const stopped = [];
@@ -294,6 +316,17 @@ function buildInput(sectionId, param) {
     wrap.appendChild(track);
     wrap.appendChild(text);
     return wrap;
+  }
+  if (param.type === "str") {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = value == null ? "" : String(value);
+    if (param.placeholder) input.placeholder = param.placeholder;
+    if (param.max_len) input.maxLength = param.max_len;
+    input.addEventListener("input", () => {
+      state.values[sectionId][param.key] = input.value;
+    });
+    return input;
   }
   if (param.type === "enum") {
     const select = document.createElement("select");

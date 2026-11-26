@@ -44,6 +44,7 @@ TF 归属保持单一：
 - RDK X5，推荐 ROS 2 Humble。
 - `slam_toolbox`、`nav2_bringup`、`robot_localization`。
 - `rosbridge_server`。
+- `websockets`（`fleet_agent` 连接中控用；`pip3 install websockets`）。
 - `python3-opencv` 以及包含 `cv2.aruco` 的 OpenCV contrib。
 - 相机内参由 `/camera_info` 提供，通常来自 `hobot_usb_cam` 的标定文件。
 
@@ -51,7 +52,8 @@ TF 归属保持单一：
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select originbot_delivery
+# fleet 接入新增了 originbot_msgs 的 msg/srv，必须一起编译
+colcon build --symlink-install --packages-select originbot_msgs originbot_delivery
 source install/setup.bash
 ```
 
@@ -72,6 +74,138 @@ http://<RDK_X5_IP>:8080
 ```text
 ws://<RDK_X5_IP>:9090
 ```
+
+## 车队接入配置（机器人 ID / ROS 域）
+
+多台车跑同一份代码时，每台车必须有不同的 `robot_id` 和 `ROS_DOMAIN_ID`，
+否则同一 DDS 域里的 `/scan`、`/cmd_vel`、`/tf` 会互相串。
+
+打开参数配置页：
+
+```text
+http://<RDK_X5_IP>:8080/params.html
+```
+
+在“车队接入（机器人身份）”中填写：
+
+| 参数 | 示例 | 说明 |
+|---|---|---|
+| 小车 ID | `rb01` | 必须与中控 `config/demo.json` 的 `robots[].id` 一致 |
+| ROS_DOMAIN_ID | `11` | 每台车唯一，建议 11、12、13… |
+| ROS 仅本机通信 | 开 | 机器人内部 DDS 不出本机，最安全 |
+| 中控地址 | `ws://192.168.1.10:8000` | `fleet_agent` 连接的中控 |
+| 地图/路网版本 | `demo-1` | 必须与中控配置版本一致 |
+
+> “ROS 仅本机通信”开启后，外部电脑的 `ros2 topic list` 看不到本车 topic；
+> 这是有意的隔离。Web 页面和 rosbridge 走 TCP，不受影响。
+
+保存后点“保存并重启整车服务”：
+
+1. 参数写入 `~/.originbot_delivery/config/robot_params.json`；
+2. 生成 `generated/fleet.json` 和 `generated/fleet.env`；
+3. `delivery_bringup.launch.py` 在创建任何 ROS 节点前读取 `fleet.json`，
+   设置 `ROS_DOMAIN_ID` / `ROS_LOCALHOST_ONLY`；
+4. 整车服务重启，Web/rosbridge 一起切到新域，页面会断开约 10 秒。
+
+> **注意**：`8080` 是 Web 页面，`9090` 是 rosbridge WebSocket，不是配置页面。
+> `ROS_DOMAIN_ID` 是启动期环境变量，运行中的进程改不了；所以必须整栈重启。
+> 如果机器人不是用 systemd 自启动，按钮会提示手动重启
+> `ros2 launch originbot_delivery delivery_bringup.launch.py`。
+> “重启整车服务”需要服务以 root 运行；若 `RUN_USER` 是普通用户，
+> 请用 `sudo systemctl restart originbot-delivery`，或给该用户配置
+> 免密 sudoers。
+
+`fleet_agent` 可以直接读取 `fleet.json`；手动运行时也可以 source
+`fleet.env`：
+
+```bash
+source ~/.originbot_delivery/config/generated/fleet.env
+python3 fleet_agent.py   # 自动读取 robot_id / server / graph_version
+```
+
+> 如果 `fleet_agent` 是独立的 systemd 服务，修改 `ROS_DOMAIN_ID` 后
+> 它也要一起重启，否则 agent 还在旧域里，看不到整车服务。最省事的做法是
+> 把 agent 并入 `delivery_bringup.launch.py`，跟整车服务同生共死。
+
+## 中控调度接入（fleet_agent）
+
+车端已经实现中控协议。调度端（Windows `fleet_center`）不需要安装 ROS，
+机器人主动外连中控 WebSocket，不需要开放任何入站端口。
+
+### 车端新增接口
+
+```text
+/delivery/fleet_task     originbot_msgs/srv/ExecuteRoute    # 中控下发整条路径
+/delivery/fleet_permit   originbot_msgs/srv/ExtendPermit    # 延长 permit 与租约
+/delivery/fleet_mode     originbot_msgs/srv/SetFleetMode    # LOCAL / FLEET / SAFE
+/route/fleet_state       originbot_msgs/msg/FleetRobotState # 5 Hz 状态
+/route/fleet_event       originbot_msgs/msg/FleetEvent      # 节点/到站/阻塞/租约事件
+```
+
+这些服务由 `route_follower` 提供（permit 必须在执行器内部才能严格执行），
+`delivery_server` 只订阅 `/route/fleet_state` 做 Web 端互锁。
+
+### 行为约定
+
+- `LOCAL`：Web 本地导航和手动遥控可用，中控任务会被拒绝；
+- `FLEET`：只接受中控任务，Web 本地导航/手动模式自动锁定；
+- `SAFE`：立即停车，等待人工处理；
+- 路径由中控给，车端不再重新 Dijkstra；
+- `permit_index` 是硬边界：到达边界且许可未延长时停车并发
+  `WAITING_PERMIT`，绝不越过；
+- 租约 `lease_sec` 到期未刷新：立即停车、发 `LEASE_LOST`、进入 SAFE；
+- 激光缺失、TF 丢失、前方障碍都会发 `BLOCKED`，恢复后发 `BLOCKED_CLEARED`；
+- 每跨过一个节点发 `NODE_PASSED`，中控据此释放已走过的边并延长许可；
+- 空闲（无车队任务）且已定位时，按当前位姿把最近的路网节点作为
+  `current_node` 上报，`node_source="NEAREST"`，并带 `node_distance`。
+  中控据此恢复人工挪车后的位置和占用；距离超过
+  “空闲位置上报距离”（`idle_node_max_dist`，默认 1.0 米）时上报空节点，
+  中控会认为位置未知并拒绝派单，直到把车挪到节点附近。
+
+### fleet_agent
+
+`fleet_agent` 已作为独立可执行节点加入包内，并随
+`delivery_bringup.launch.py` 一起启动。它负责：
+
+1. 发现 `/delivery/fleet_mode` 不存在时，调用 `/delivery/control_system`
+   拉起底盘和导航栈；
+2. 等待 AMCL 定位可用（`/route/fleet_state.localized`）且服务就绪后，
+   切 FLEET 并连接中控；
+3. 转发任务、许可、取消、接管；上报状态和事件；
+4. 中控失联超过 `lease_sec + 3s` 时取消任务（车端第二道保险）；
+5. 人工接管后保持 LOCAL，直到中控明确发 `set_mode FLEET`，不会自动抢回控制权。
+
+依赖：
+
+```bash
+pip3 install websockets
+```
+
+### 初始位姿
+
+AMCL 冷启动必须有初始位姿，定位起来后 `fleet_agent` 才会连接中控。
+
+两种做法：
+
+- **默认/安全**：每次开机在 Web 页面点一次“设定位姿”（或调用
+  `/delivery/set_pose`）；
+- **无人值守**：在“车队接入”里填写“待命节点”（如 `p1`）并打开
+  “开机自动设初始位姿”。导航启动时会用 `routes.json` 里该节点的
+  坐标设置 AMCL。**只有每次开机车都停在待命位时才能开启**，否则
+  定位会从一个错误位置开始。
+
+人工把车搬走再放下时，不要依赖开机自动设位姿：放下后先在 Web 地图上
+重新设一次初始位姿，确认车标在正确位置，再让车切回 FLEET。车端会按
+新位姿上报最近的节点，中控自动更新位置和占用，不需要手动改配置。
+
+### 现场一致性检查
+
+- 中控 `config/demo.json` 的节点/站点坐标必须和本车 `routes.json` 在
+  同一张地图的 `map` 坐标系下；
+- 中控与本车的 `version` / `graph_version` 必须完全一致，否则 agent
+  会进入 SAFE；
+- 每台车 `robot_id` 唯一且与中控 `robots[].id` 一致；
+- 每台车 `ROS_DOMAIN_ID` 唯一，`ROS_LOCALHOST_ONLY=1`。
 
 ## 开机自启动
 

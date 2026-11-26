@@ -26,6 +26,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
+from originbot_msgs.msg import FleetRobotState
 from originbot_msgs.srv import CancelNavigation
 from originbot_msgs.srv import ControlSystem
 from originbot_msgs.srv import MapFile
@@ -34,11 +35,9 @@ from originbot_msgs.srv import NavigateToStation
 from originbot_msgs.srv import ParamsEntry
 from originbot_msgs.srv import RouteGraph
 from originbot_msgs.srv import SaveMap
-from originbot_msgs.srv import SetAuthority
 from originbot_msgs.srv import SetPose
 from originbot_msgs.srv import StationEntry
 
-from .robot_identity import AUTHORITY_VALUES, load_identity
 from .robot_params import ParamsStore
 
 
@@ -573,6 +572,7 @@ class DeliveryServer(Node):
         self.map_directory.mkdir(parents=True, exist_ok=True)
         self.state_file = config_dir / "state.json"
         self.state = self.load_state()
+        self.fleet_config = self.load_fleet_config()
 
         self.station_store = StationStore(stations_file, {"stations": []})
         self.marker_store = MarkerStore(
@@ -582,15 +582,13 @@ class DeliveryServer(Node):
         self.route_store = RouteStore(
             str(config_dir / "routes.json"), {"nodes": [], "edges": []}
         )
-        # 车队身份 + 控制权（阶段 0）。per-robot 配置与"全车队共用"的配置束
-        # （map/stations/routes）刻意分开：这里放"这辆车是谁、回桩在哪、默认要什么控制权"。
-        self.identity = load_identity(config_dir / "robot_identity.json")
-        self.robot_id = self.identity.get("robot_id", "")
-        self.authority = self.identity.get("default_authority", "debug")
-        self.authority_lock = threading.Lock()
         # 当前导航任务使用的模式：free=Nav2 自由避障 / route=轨道路网。
         # 用于取消导航时分发到正确的执行器，完成/取消后置回 None。
         self.active_nav_mode = None
+        # 车队模式由 route_follower 发布；FLEET 时拒绝 Web 本地导航/设位姿，
+        # 避免操作员与中控同时写 /cmd_vel。
+        self.fleet_mode = "LOCAL"
+        self.fleet_task_id = ""
         self.subprocess_controller = SubprocessController(
             self, self.map_directory / "logs"
         )
@@ -632,17 +630,6 @@ class DeliveryServer(Node):
         self.initial_pose_pub = self.create_publisher(
             PoseWithCovarianceStamped, "/initialpose", initial_pose_qos
         )
-        # 控制权单一真值：latched(TRANSIENT_LOCAL) 发布，route_follower 与 Web 端
-        # 据此互斥 /cmd_vel 写者；latched 让新连接的订阅端立刻拿到当前值。
-        authority_qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-        )
-        self.authority_pub = self.create_publisher(
-            String, "/delivery/authority", authority_qos
-        )
         self.nav_state_client = self.create_client(GetState, "/bt_navigator/get_state")
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.nav_goal_handle = None
@@ -652,6 +639,9 @@ class DeliveryServer(Node):
         # 终态关键词与 Nav2 模式一致，复用前端的导航目标清理逻辑。
         self.route_status_sub = self.create_subscription(
             String, "/route/status", self.route_status_callback, 10
+        )
+        self.fleet_state_sub = self.create_subscription(
+            FleetRobotState, "/route/fleet_state", self.fleet_state_callback, 10
         )
         self.route_nav_client = self.create_client(
             NavigateToStation, "/route/navigate"
@@ -665,7 +655,6 @@ class DeliveryServer(Node):
         self.pending_pose_lock = threading.Lock()
         self.pending_user_pose = None
         self.pending_map_odom = None
-        self.pending_boot_pose = None
         self._initial_pose_guard = threading.Lock()
         # ArUco 视觉定位开关：默认关闭（无 ArUco 码时空转占约 2 核 CPU）
         # 需要时通过环境变量 ENABLE_ARUCO=1 开启
@@ -699,29 +688,23 @@ class DeliveryServer(Node):
         self.create_service(RouteGraph, "/delivery/route", self.route_callback)
         self.create_service(SaveMap, "/delivery/save_map", self.save_map_callback)
         self.create_service(SetPose, "/delivery/set_pose", self.set_pose_callback)
-        self.create_service(
-            SetAuthority, "/delivery/set_authority", self.set_authority_callback
-        )
         self.create_service(Trigger, "/delivery/shutdown", self.shutdown_callback)
         self.create_service(ParamsEntry, "/delivery/params", self.params_callback)
 
-        # 上电即广播当前控制权（latched，晚起的 route_follower / Web 也会立刻收到）。
-        self._publish_authority(self.authority)
-        boot_pose = self.identity.get("boot_pose")
-        if boot_pose:
-            self.pending_boot_pose = dict(boot_pose)
-        self.get_logger().info(
-            f"送餐任务服务已就绪 robot_id={self.robot_id or '（未分配）'} "
-            f"控制权={self.authority} "
-            f"boot_pose={'已配置' if boot_pose else '未配置'}")
-        if not boot_pose and self.identity.get("robot_id"):
-            self.get_logger().warning(
-                "本车未配置 boot_pose：冷启动无自动初始位姿，"
-                "需在 Web 设定位姿或用 set_robot_id --capture-boot-pose 记录回桩位")
+        self.get_logger().info("送餐任务服务已就绪")
 
     def load_state(self):
         try:
             with open(self.state_file, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return {}
+
+    def load_fleet_config(self):
+        """读取 Web 参数页生成的 fleet.json（可能还不存在）。"""
+        path = Path.home() / ".originbot_delivery" / "config" / "generated" / "fleet.json"
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
                 return json.load(handle)
         except (OSError, ValueError):
             return {}
@@ -882,19 +865,16 @@ class DeliveryServer(Node):
                         self.get_logger().warning(
                             "建图坐标系已过期(>600s)，请在 Web 端地图上手动设定位姿"
                         )
-                if pose is None and self.pending_boot_pose is not None:
-                    # 无 ArUco 时的冷启动位姿来源：本车回桩位（per-robot 配置，不设过期，
-                    # 因为它是常置的部署参数而非一次性会话数据）。优先级最低：人工设位与
-                    # 同会话建图交接都更准确。
-                    bp = self.pending_boot_pose
-                    pose = (bp["x"], bp["y"], bp["yaw"])
+            if pose is None:
+                pose = self._pose_from_home()
+                if pose is not None:
                     self.publish_status(
-                        "使用本车回桩位姿 boot_pose 注入 AMCL 初始位姿 "
-                        f"(robot_id={self.robot_id or '未分配'})")
+                        "按待命节点 {} 自动设置初始位姿（前提：小车停在待命位）"
+                        .format(self.fleet_config.get("home_node", ""))
+                    )
             if pose is None:
                 self.publish_status(
                     "无可用初始位姿，请在 Web 端地图上手动设定位姿后重试"
-                    "（可用 set_robot_id --capture-boot-pose 记录回桩位以自动注入）"
                 )
                 return
             # 重复发布直到 AMCL 开始输出位姿（收到初始位姿并收敛后才会发布 map→odom）
@@ -911,6 +891,34 @@ class DeliveryServer(Node):
             self.publish_status("初始位姿已发送但 AMCL 未确认收敛，请检查定位/雷达")
         finally:
             self._initial_pose_guard.release()
+
+    def _pose_from_home(self):
+        """按 Web 配置的待命节点给出 AMCL 初始位姿；未开启时返回 None。
+
+        这是无人值守开机的兜底：车必须停在待命位，否则坐标是错的。
+        """
+        if not self.fleet_config.get("auto_home_pose"):
+            return None
+        node_name = str(self.fleet_config.get("home_node") or "").strip()
+        if not node_name:
+            return None
+        self.route_store.reload_if_changed()
+        for node in self.route_store.data.get("nodes", []):
+            if str(node.get("name")) != node_name and str(
+                node.get("station") or ""
+            ) != node_name:
+                continue
+            try:
+                return (
+                    float(node["x"]),
+                    float(node["y"]),
+                    float(node.get("yaw", 0.0)),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+        self.get_logger().warning(
+            f"待命节点 {node_name} 不在 routes.json 中，无法自动设初始位姿")
+        return None
 
     def _amcl_has_pose(self, timeout_sec=2.0):
         """检查 AMCL 是否已在定位。
@@ -939,6 +947,10 @@ class DeliveryServer(Node):
             self.destroy_subscription(sub)
 
     def set_pose_callback(self, request, response):
+        if self.fleet_mode == "FLEET" and self.fleet_task_id:
+            response.success = False
+            response.message = "车队任务执行中，不能重设初始位姿；请先人工接管"
+            return response
         if self.subprocess_controller.is_running("mapping"):
             response.success = False
             response.message = "建图进行中，不能设定位姿，请先停止建图"
@@ -962,40 +974,6 @@ class DeliveryServer(Node):
         response.message = (
             f"初始位姿已设置 (x={x:.3f}, y={y:.3f}, yaw={yaw:.3f})"
         )
-        return response
-
-    def _publish_authority(self, authority):
-        msg = String()
-        msg.data = authority
-        self.authority_pub.publish(msg)
-
-    def set_authority_callback(self, request, response):
-        """设置/查询控制权。authority 留空表示只查询当前值（供 Web 主动拉取）。"""
-        wanted = (request.authority or "").strip().lower()
-        response.authority = self.authority
-        if wanted == "":
-            response.success = True
-            response.message = f"当前控制权：{self.authority}"
-            return response
-        if wanted not in AUTHORITY_VALUES:
-            response.success = False
-            response.message = f"未知控制权：{wanted}（支持 controlled / debug）"
-            return response
-        if wanted == self.authority:
-            response.success = True
-            response.message = f"控制权已是 {wanted}"
-            self._publish_authority(wanted)  # 幂等重发，便于订阅端重新对齐
-            return response
-        with self.authority_lock:
-            self.authority = wanted
-        self._publish_authority(wanted)
-        self.publish_status(
-            "控制权已切换为受控（本地手动控制被禁止）"
-            if wanted == "controlled"
-            else "控制权已切换为本地接管（中心不再派发任务）")
-        response.success = True
-        response.authority = wanted
-        response.message = f"控制权已切换为 {wanted}"
         return response
 
     def shutdown_callback(self, request, response):
@@ -1165,6 +1143,9 @@ class DeliveryServer(Node):
                     # 导航栈停了，路网跟随器一并停（它只消费 AMCL 的 TF）
                     self.subprocess_controller.stop("route")
                     self.active_nav_mode = None
+                    # 跟随器已退出，车队模式互锁解除，避免 Web 永久锁死
+                    self.fleet_mode = "LOCAL"
+                    self.fleet_task_id = ""
         response.success = success
         response.message = message
         self.publish_status(message)
@@ -1282,17 +1263,16 @@ class DeliveryServer(Node):
         return response
 
     def navigate_callback(self, request, response):
+        if self.fleet_mode != "LOCAL":
+            response.accepted = False
+            response.message = (
+                f"当前为 {self.fleet_mode} 模式，Web 本地导航已禁用；"
+                "请在中控派单，或先切回 LOCAL")
+            return response
         mode = (getattr(request, "mode", "") or "free").strip().lower()
         if mode not in ("free", "route"):
             response.accepted = False
             response.message = f"未知导航方式：{mode}（支持 free / route）"
-            return response
-        if self.authority == "controlled" and mode == "free":
-            # 生产采用轨道路网：受控态只允许 route，自由导航会绕过路网语义
-            response.accepted = False
-            response.message = (
-                "受控模式下只允许轨道路线导航（free 已拒绝）；"
-                "确需自由导航请先接管控制权（debug）")
             return response
         station = self.station_store.find(request.station_name)
         if station is None:
@@ -1534,6 +1514,14 @@ class DeliveryServer(Node):
         response.success = True
         response.message = "已请求取消导航"
         return response
+
+    def fleet_state_callback(self, msg):
+        """跟踪 route_follower 的车队模式，作为 Web 本地操作的互锁。
+
+        route_follower 未运行时不会发消息，保持 LOCAL 默认值。
+        """
+        self.fleet_mode = msg.mode or self.fleet_mode
+        self.fleet_task_id = msg.task_id
 
     def route_status_callback(self, msg):
         """转发路网跟随器状态到统一状态流；终态时清除当前导航模式。"""

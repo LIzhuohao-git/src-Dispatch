@@ -35,6 +35,7 @@ ROUTE_PARAM_DEFAULTS = {
     "scan_stale_sec": 3.0,
     "on_ramp_max": 0.60,
     "nearest_node_max": 1.50,
+    "idle_node_max_dist": 1.0,
 }
 
 

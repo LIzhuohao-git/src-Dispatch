@@ -11,6 +11,8 @@
       imu.json           IMU 安装位姿（originbot_base/launch/robot.launch.py 读取）
       chassis.json       底盘速度标定（originbot_base/launch/robot.launch.py 读取）
       camera.json        相机安装位姿（originbot_delivery/launch/aruco.launch.py 读取）
+      fleet.json         每台车的 robot_id / ROS_DOMAIN_ID / 中控地址，启动文件读取
+      fleet.env          同上，供 shell 手动 source / agent 使用（带 export）
       ekf.yaml           robot_localization EKF（odom_ekf.launch.py 读取）
       slam_toolbox.yaml  slam_toolbox 建图（delivery_server 启动时经 slam_params_file 注入）
       nav2_params.yaml   Nav2 全套（含 AMCL，启动时经 params_file 注入）
@@ -24,11 +26,13 @@
 import copy
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 
 import yaml
 
-# 参数 schema。type: bool / int / float / enum
+# 参数 schema。type: bool / int / float / enum / str
 #   label  表单里显示的中文名称
 #   note   中文说明（生效机理、调参建议）
 #   group  同一参数组内的子分组标题（可选）
@@ -36,6 +40,47 @@ import yaml
 #   legacy 旧版键名（可选）。改键名后用它把用户已保存的旧值迁移过来，
 #          避免升级后参数悄悄回到默认值；仅在 robot_params.json 里生效
 SCHEMA = [
+    {
+        "id": "fleet",
+        "title": "车队接入（机器人身份）",
+        "apply": "保存后需重启整车服务生效；ROS_DOMAIN_ID 改变后 Web/rosbridge 会切到新域，请重新连接",
+        "params": [
+            {"key": "robot_id", "type": "str", "default": "",
+             "pattern": r"^[A-Za-z0-9_-]{1,32}$",
+             "label": "小车 ID",
+             "note": "必须与中控 config 的 robots[].id 一致，例如 rb01。"
+                     "同一局域网内不能重复；修改后需重启整车服务"},
+            {"key": "ros_domain_id", "type": "int", "default": 11,
+             "min": 0, "max": 232, "step": 1,
+             "label": "ROS_DOMAIN_ID",
+             "note": "每台车唯一，建议 11、12、13…；0 是默认域。"
+                     "多车共用同一个域会互相看到 topic/TF。"
+                     "修改后必须重启整车服务，Web/rosbridge 也会切到新域"},
+            {"key": "ros_localhost_only", "type": "bool", "default": True,
+             "label": "ROS 仅本机通信",
+             "note": "开启后 DDS 只走本机回环，机器人之间不会互相发现；"
+                     "需要从外部电脑用 ros2 工具直连本车时关闭"},
+            {"key": "fleet_server", "type": "str", "default": "",
+             "pattern": r"^$|^wss?://[^\s]+$",
+             "label": "中控地址",
+             "note": "fleet_agent 连接的中控 WebSocket，例如 "
+                     "ws://192.168.1.10:8000；留空则 agent 启动时会报错"},
+            {"key": "graph_version", "type": "str", "default": "demo-1",
+             "pattern": r"^[A-Za-z0-9_.-]{1,64}$",
+             "label": "地图/路网版本",
+             "note": "必须与中控 config/demo.json 的 version 一致；"
+                     "不一致时 agent 会进入 SAFE，不参与派单"},
+            {"key": "home_node", "type": "str", "default": "",
+             "pattern": r"^$|^[A-Za-z0-9_.-]{1,32}$",
+             "label": "待命节点",
+             "note": "本车开机停放的 routes.json 节点名，例如 p1。"
+                     "配合下一项自动设初始位姿；留空则每次都要手动定位"},
+            {"key": "auto_home_pose", "type": "bool", "default": False,
+             "label": "开机自动设初始位姿",
+             "note": "开启后导航启动时按“待命节点”的坐标向 AMCL 发初始位姿。"
+                     "仅当每次开机车都停在待命位时才可开启，否则定位会错"},
+        ],
+    },
     {
         "id": "lidar",
         "title": "激光雷达（STL06N）",
@@ -569,6 +614,12 @@ SCHEMA = [
              "min": 0.5, "max": 3.0, "step": 0.05, "group": "上车接入",
              "label": "最近节点上车距离（米）",
              "note": "投影超限改为就近节点直线接入；超过该值报错要求先挪车"},
+            # ---- 车队位置上报 ----
+            {"key": "idle_node_max_dist", "type": "float", "default": 1.0,
+             "min": 0.2, "max": 3.0, "step": 0.05, "group": "车队位置上报",
+             "label": "空闲位置上报距离（米）",
+             "note": "空闲时把当前位姿投影到最近路网节点上报中控，用于人工挪车后"
+                     "恢复位置和占用；超过该距离视为不在节点上，中控不会派单"},
         ],
     },
 ]
@@ -614,6 +665,15 @@ def _coerce(param, value):
         text = str(value).strip()
         if text not in param["options"]:
             raise ValueError(f"{param['label']} 只能是 {'/'.join(param['options'])}")
+        return text
+    if ptype == "str":
+        text = str(value).strip()
+        pattern = param.get("pattern")
+        if pattern and not re.fullmatch(pattern, text):
+            raise ValueError(f"{param['label']} 格式不正确")
+        max_len = param.get("max_len")
+        if max_len and len(text) > int(max_len):
+            raise ValueError(f"{param['label']} 不能超过 {max_len} 个字符")
         return text
     return value
 
@@ -711,6 +771,8 @@ class ParamsStore:
         self._write_launch_json("camera.json", "camera")
         self._write_launch_json("ekf.json", "ekf")
         self._write_launch_json("route.json", "route")
+        self._write_launch_json("fleet.json", "fleet")
+        self._write_fleet_env()
         self._write_yaml_merge(
             "ekf.yaml", "ekf",
             "originbot_navigation", "config/ekf.yaml",
@@ -741,6 +803,29 @@ class ParamsStore:
         tmp_path = str(path) + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+
+    def _write_fleet_env(self):
+        """生成可被 shell source 的车队身份环境文件（带 export）。
+
+        注意：ROS_DOMAIN_ID 只能在 ROS 进程启动前生效，所以这个文件是给
+        启动脚本/agent 读的；运行中的进程改不了自己的 DDS 域。
+        整车 launch 直接读 fleet.json，不依赖本文件。
+        """
+        values = self.data["fleet"]
+        lines = [
+            "# 由 Web 参数配置页生成，请勿手工修改；再次保存参数会覆盖本文件。",
+            f"export ROBOT_ID={shlex.quote(str(values['robot_id']))}",
+            f"export ROS_DOMAIN_ID={int(values['ros_domain_id'])}",
+            "export ROS_LOCALHOST_ONLY="
+            + ("1" if values["ros_localhost_only"] else "0"),
+            f"export FLEET_SERVER={shlex.quote(str(values['fleet_server']))}",
+            f"export GRAPH_VERSION={shlex.quote(str(values['graph_version']))}",
+        ]
+        path = self.generated_dir / "fleet.env"
+        tmp_path = str(path) + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
         os.replace(tmp_path, path)
 
     @staticmethod
