@@ -398,12 +398,21 @@ class RouteFollower(Node):
         self.declare_parameter("v_accel", 0.5)          # m/s^2 速度斜率
         self.declare_parameter("w_accel", 2.0)          # rad/s^2 角速度斜率
         self.declare_parameter("lookahead", 0.35)
+        self.declare_parameter("lookahead_time", 1.3)    # 自适应前视：L = clamp(v*t, min, max)
+        self.declare_parameter("lookahead_min", 0.40)
+        self.declare_parameter("lookahead_max", 0.70)
+        self.declare_parameter("steer_gain", 2.0)        # 纯跟踪转向增益
+        self.declare_parameter("pose_filter_alpha", 0.0) # 0=关闭 map->base 低通
+        self.declare_parameter("max_cross_track_error", 0.25)  # 0=关闭横向偏离检查
+        self.declare_parameter("tf_stale_sec", 1.0)      # 0=关闭 TF 时间戳检查
         self.declare_parameter("rotate_threshold", 0.9)  # 航向偏差超过该值先原地转向
         self.declare_parameter("goal_xy_tolerance", 0.10)
         self.declare_parameter("goal_yaw_tolerance", 0.10)
         self.declare_parameter("align_yaw_speed", 0.6)
         self.declare_parameter("scan_topic", "/scan")
         self.declare_parameter("scan_half_fov_deg", 30.0)
+        self.declare_parameter("scan_angle_offset_rad", 0.0)
+        self.declare_parameter("robot_front_offset", 0.05)
         self.declare_parameter("stop_distance", 0.45)
         self.declare_parameter("slow_distance", 0.80)
         self.declare_parameter("resume_clear_sec", 1.5)   # 持续畅通该时长才恢复行驶
@@ -434,11 +443,24 @@ class RouteFollower(Node):
         self.v_accel = float(self.get_parameter("v_accel").value)
         self.w_accel = float(self.get_parameter("w_accel").value)
         self.lookahead = float(self.get_parameter("lookahead").value)
+        self.lookahead_time = float(self.get_parameter("lookahead_time").value)
+        self.lookahead_min = float(self.get_parameter("lookahead_min").value)
+        self.lookahead_max = float(self.get_parameter("lookahead_max").value)
+        self.steer_gain = float(self.get_parameter("steer_gain").value)
+        self.pose_filter_alpha = float(
+            self.get_parameter("pose_filter_alpha").value)
+        self.max_cross_track_error = float(
+            self.get_parameter("max_cross_track_error").value)
+        self.tf_stale_sec = float(self.get_parameter("tf_stale_sec").value)
         self.rotate_threshold = float(self.get_parameter("rotate_threshold").value)
         self.goal_xy_tolerance = float(self.get_parameter("goal_xy_tolerance").value)
         self.goal_yaw_tolerance = float(self.get_parameter("goal_yaw_tolerance").value)
         self.align_yaw_speed = float(self.get_parameter("align_yaw_speed").value)
         self.scan_half_fov = math.radians(float(self.get_parameter("scan_half_fov_deg").value))
+        self.scan_angle_offset = float(
+            self.get_parameter("scan_angle_offset_rad").value)
+        self.robot_front_offset = float(
+            self.get_parameter("robot_front_offset").value)
         self.stop_distance = float(self.get_parameter("stop_distance").value)
         self.slow_distance = float(self.get_parameter("slow_distance").value)
         self.resume_clear_sec = float(self.get_parameter("resume_clear_sec").value)
@@ -471,6 +493,7 @@ class RouteFollower(Node):
         self.last_progress_time = 0.0
         self.tf_fail_notified = False
         self.scan_fail_notified = False
+        self._filtered_pose = None
 
         # ---------- 车队模式状态 ----------
         # LOCAL：Web 本地调试；FLEET：只接受中控任务；SAFE：停车等待人工。
@@ -575,6 +598,7 @@ class RouteFollower(Node):
             self.cur_w = 0.0
             self.tf_fail_notified = False
             self.scan_fail_notified = False
+            self._filtered_pose = None
         self._publish_path_viz([])  # 清掉旧路径显示
         self._status(f"已开始前往 {station_name}（轨道路线，经节点 {node_name}）")
         response.accepted = True
@@ -648,6 +672,7 @@ class RouteFollower(Node):
         self.fleet_task_id = ""
         self.fleet_goal = ""
         self.fleet_node_index = 0
+        self._filtered_pose = None
         if set_mode_safe:
             self.fleet_mode = "SAFE"
             self._status("已进入 SAFE 模式，等待人工处理")
@@ -668,6 +693,7 @@ class RouteFollower(Node):
             self.lease_until = 0.0
         self.fleet_task_id = ""
         self.fleet_goal = ""
+        self._filtered_pose = None
 
     def _update_fleet_nodes(self, s):
         """跨过节点时逐个上报 NODE_PASSED，中控据此释放已走过的边。"""
@@ -807,6 +833,7 @@ class RouteFollower(Node):
             self.fleet_blocked_reported = False
             self.tf_fail_notified = False
             self.scan_fail_notified = False
+            self._filtered_pose = None
 
         self._publish_path_viz(path.points)
         self._status(
@@ -993,9 +1020,12 @@ class RouteFollower(Node):
             self._finish("CANCELLED", "导航已取消（轨道路线）")
             return
 
-        pose = self._lookup_pose()
+        engaging = self.state in ("ROTATE", "DRIVE", "ALIGN") and (
+            abs(self.cur_v) > 0.02 or abs(self.cur_w) > 0.02)
+        pose = self._lookup_pose(check_stale=engaging)
         if pose is None:
             self._publish_zero()
+            self._filtered_pose = None
             if not self.tf_fail_notified:
                 self.tf_fail_notified = True
                 self._status("路网导航：未获取到定位 TF，停车等待定位恢复")
@@ -1037,6 +1067,20 @@ class RouteFollower(Node):
         self.scan_fail_notified = False
 
         state = self.state
+        # 横向偏离保护：AMCL 跳变/打滑走偏过大时停车，不要继续按错误位姿行驶。
+        if (
+            self.max_cross_track_error > 0.0
+            and self.path is not None
+            and state in ("ROTATE", "DRIVE", "ALIGN")
+        ):
+            _, cross_track = self.path.project(pose[0], pose[1])
+            if cross_track > self.max_cross_track_error:
+                self._publish_zero()
+                self._finish(
+                    "FAILED",
+                    f"路网导航失败：偏离路径 {cross_track:.2f} 米"
+                    f"（上限 {self.max_cross_track_error:.2f} 米）")
+                return
         # 起步转向（ROTATE）与到站对准（ALIGN）阶段放行原地旋转：
         # 掉头/到站贴墙场景下车头贴近障碍时，停车等待将永远无法完成对准；
         # 原地自转所需净空远小于行驶，对准完成进入 DRIVE 后恢复完整避障逻辑。
@@ -1100,7 +1144,8 @@ class RouteFollower(Node):
                     "原地等待中控延长")
                 return
             target = self.path.point_at(
-                min(s_robot + self.lookahead, limit_s))
+                min(s_robot + self._effective_lookahead(abs(self.cur_v)),
+                    limit_s))
             alpha = wrap_angle(math.atan2(target[1] - y, target[0] - x) - yaw)
             if abs(alpha) < 0.35 or self.path.total < 0.05:
                 self._set_state("DRIVE")
@@ -1157,11 +1202,12 @@ class RouteFollower(Node):
                     self._ramp_and_publish(0.0, 0.0)
                 return
             # 目标点：沿路径向前 lookahead，且绝不越过许可边界
-            ld = min(self.lookahead, max(0.08, remaining))
+            la = self._effective_lookahead(abs(self.cur_v))
+            ld = min(la, max(0.08, remaining))
             target = self.path.point_at(min(s_robot + ld, limit_s))
             alpha = wrap_angle(math.atan2(target[1] - y, target[0] - x) - yaw)
 
-            if abs(alpha) > self.rotate_threshold and remaining > self.lookahead:
+            if abs(alpha) > self.rotate_threshold and remaining > la:
                 # 大偏差先原地转向
                 self._ramp_and_publish(
                     0.0, clamp(2.0 * alpha, -self.max_vel_theta, self.max_vel_theta))
@@ -1185,7 +1231,9 @@ class RouteFollower(Node):
                 # 转弯降速（保底 0.5：航向微抖不再把速度砍到 30%，
                 # 避免直线段速度忽高忽低形成"抽动"感）
                 v_target *= max(0.5, math.cos(alpha))
-                w_target = v_target * 2.0 * math.sin(alpha) / max(0.05, ld)
+                w_target = (
+                    v_target * self.steer_gain * math.sin(alpha)
+                    / max(0.05, ld))
                 self._ramp_and_publish(
                     clamp(v_target, 0.0, self.max_vel_x),
                     clamp(w_target, -self.max_vel_theta, self.max_vel_theta))
@@ -1227,14 +1275,42 @@ class RouteFollower(Node):
 
     # ================= 感知/执行辅助 =================
 
-    def _lookup_pose(self):
+    def _effective_lookahead(self, speed):
+        """自适应前视距离：lookahead_time=0 时退回固定 lookahead。"""
+        if self.lookahead_time > 0.0:
+            lower = min(self.lookahead_min, self.lookahead_max)
+            upper = max(self.lookahead_min, self.lookahead_max)
+            return clamp(abs(speed) * self.lookahead_time, lower, upper)
+        return max(0.05, self.lookahead)
+
+    def _lookup_pose(self, check_stale=False):
         try:
             transform = self.tf_buffer.lookup_transform(
                 self.map_frame, self.base_frame, Time())
         except Exception:
             return None
+        if check_stale and self.tf_stale_sec > 0.0:
+            stamp = transform.header.stamp
+            if stamp.sec != 0 or stamp.nanosec != 0:
+                now = self.get_clock().now().to_msg()
+                now_s = now.sec + now.nanosec * 1e-9
+                stamp_s = stamp.sec + stamp.nanosec * 1e-9
+                if now_s - stamp_s > self.tf_stale_sec:
+                    return None
         t = transform.transform.translation
         yaw = yaw_from_quaternion(transform.transform.rotation)
+        if 0.0 < self.pose_filter_alpha < 1.0:
+            if self._filtered_pose is None:
+                self._filtered_pose = (t.x, t.y, yaw)
+            else:
+                px, py, pyaw = self._filtered_pose
+                a = self.pose_filter_alpha
+                self._filtered_pose = (
+                    a * t.x + (1.0 - a) * px,
+                    a * t.y + (1.0 - a) * py,
+                    wrap_angle(pyaw + a * wrap_angle(yaw - pyaw)),
+                )
+            return self._filtered_pose
         return (t.x, t.y, yaw)
 
     def _idle_nearest_node(self, pose):
@@ -1276,10 +1352,13 @@ class RouteFollower(Node):
         for i, r in enumerate(ranges):
             if not (r > 0.05) or not (r < 30.0) or math.isnan(r):
                 continue
-            a = wrap_angle(angle_min + i * inc)
+            a = wrap_angle(angle_min + i * inc + self.scan_angle_offset)
             if abs(a) <= self.scan_half_fov:
                 if r < best:
                     best = r
+        if math.isfinite(best):
+            # stop/slow 距离按车头余量解释：扣掉车头相对雷达测距原点的前伸量
+            best = max(0.0, best - self.robot_front_offset)
         return best
 
     def _evaluate_block(self, front_distance):
@@ -1331,6 +1410,7 @@ class RouteFollower(Node):
             self.goal_active = False
             self.cancel_requested = False
             self.path = None
+        self._filtered_pose = None
 
     def _status(self, text):
         msg = String()

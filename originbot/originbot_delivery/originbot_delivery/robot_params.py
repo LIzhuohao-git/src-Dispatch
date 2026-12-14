@@ -122,6 +122,11 @@ SCHEMA = [
              "min": 0.5, "max": 30.0, "step": 0.5,
              "label": "最大检测距离（米）",
              "note": "远场噪点多时可调小（STL06N 实测有效距离约 12m），建图/避障更干净"},
+            {"key": "enable_filter", "type": "bool", "default": False,
+             "label": "启用点云噪声滤波",
+             "note": "开启 SDK 的 STL06N 噪声滤波（NOISE_FILTER）：剔除 5m 内低强度孤立噪点，"
+                     "可能过滤低反射率薄障碍。出厂默认关闭以保持原始点云，"
+                     "建议现场 A/B 对比后决定；需重启底盘生效"},
             # ---- 安装位姿 ----
             # 注意：本组数值是 base_link -> laser_link 静态 TF 的唯一来源。
             # 雷达装歪/挪位只需改这里，重启底盘即可生效（老版本散落在
@@ -373,6 +378,48 @@ SCHEMA = [
              "min": 0.0, "max": 2.0, "step": 0.05, "group": "AMCL 定位",
              "label": "运动噪声 alpha4",
              "note": "旋转→平移噪声"},
+            {"key": "recovery_alpha_slow", "type": "float", "default": 0.001,
+             "min": 0.0, "max": 1.0, "step": 0.001, "group": "AMCL 定位",
+             "label": "慢恢复随机粒子比例",
+             "note": "按平均权重缓慢注入随机粒子，帮助定位漂移后自行恢复；"
+                     "0 表示关闭恢复（丢失后只能人工重设位姿）。建议 0.001~0.003"},
+            {"key": "recovery_alpha_fast", "type": "float", "default": 0.1,
+             "min": 0.0, "max": 1.0, "step": 0.01, "group": "AMCL 定位",
+             "label": "快恢复随机粒子比例",
+             "note": "按瞬时权重快速注入随机粒子，应对比慢恢复更急促的位姿跳变；"
+                     "建议 0.05~0.1，过大可能引入定位抖动"},
+            {"key": "do_beamskip", "type": "bool", "default": True,
+             "group": "AMCL 定位",
+             "label": "启用异常光束跳过",
+             "note": "开启后跳过与地图不一致的激光束，减少行人/临时障碍/遮挡"
+                     "对 likelihood 评分的干扰；若地图本身偏差大也可关闭对比"},
+            {"key": "beam_skip_distance", "type": "float", "default": 0.5,
+             "min": 0.05, "max": 5.0, "step": 0.05, "group": "AMCL 定位",
+             "label": "光束跳过距离阈值（米）",
+             "note": "实测端点与地图最近障碍偏差超过该距离时视为异常光束"},
+            {"key": "beam_skip_error_threshold", "type": "float", "default": 0.9,
+             "min": 0.0, "max": 1.0, "step": 0.01, "group": "AMCL 定位",
+             "label": "光束跳过错误率阈值",
+             "note": "异常光束占比超过该比例时进行 beamskip 处理"},
+            {"key": "beam_skip_threshold", "type": "float", "default": 0.3,
+             "min": 0.0, "max": 1.0, "step": 0.01, "group": "AMCL 定位",
+             "label": "光束跳过比例阈值",
+             "note": "判定需要跳过异常光束的比率阈值；保持默认 0.3 即可"},
+            {"key": "laser_likelihood_max_dist", "type": "float", "default": 2.5,
+             "min": 0.5, "max": 5.0, "step": 0.1, "group": "AMCL 定位",
+             "label": "似然场最大距离（米）",
+             "note": "likelihood_field 模型中障碍物周围的距离场上限；"
+                     "窄走廊/地图墙线有偏差时可适当调大（2.0~3.0）提高容错"},
+            {"key": "sigma_hit", "type": "float", "default": 0.25,
+             "min": 0.01, "max": 1.0, "step": 0.01, "group": "AMCL 定位",
+             "label": "命中噪声标准差（米）",
+             "note": "激光命中障碍的高斯噪声；地图/标定有偏差时可调大到 0.2~0.3，"
+                     "过大会降低匹配区分度"},
+            {"key": "max_beams", "type": "int", "default": 60,
+             "min": 10, "max": 360, "step": 10, "group": "AMCL 定位",
+             "label": "每帧参与加权的光束数",
+             "note": "从每帧激光中抽取参与似然计算的光束数量；调大更准但更耗 CPU，"
+                     "建议 60 左右"},
             # ---- 控制器/速度 ----
             {"key": "controller_frequency", "type": "float", "default": 10.0,
              "min": 1.0, "max": 30.0, "step": 1.0, "group": "控制器与速度",
@@ -531,6 +578,24 @@ SCHEMA = [
             {"key": "two_d_mode", "type": "bool", "default": True,
              "label": "二维模式",
              "note": "平面机器人保持开启，忽略 Z/俯仰等小扰动"},
+            {"key": "use_control", "type": "bool", "default": False,
+             "label": "启用控制量预测（/cmd_vel）",
+             "note": "开启后 EKF 用 /cmd_vel 做预测，转向/加减速期间更跟手"
+                     "（route 模式直接发布 /cmd_vel）。底盘执行延迟大时可能引入滞后，"
+                     "建议实测 A/B 后再决定是否开启"},
+            {"key": "odom0_differential", "type": "bool", "default": False,
+             "label": "里程计位姿按差分融合",
+             "note": "当前 ekf.yaml 同时融合 /odom 的位姿与速度；开启后绝对位姿会先"
+                     "差分为速度再融合，避免与速度重复计权。建议与关闭时对比"
+                     "/odometry/filtered 的平滑度后再决定"},
+            {"key": "imu0_relative", "type": "bool", "default": True,
+             "label": "IMU 姿态相对初始值",
+             "note": "IMU 姿态以启动时第一帧为零点（模板默认开启）；"
+                     "关闭后按绝对姿态融合，通常保持开启更稳"},
+            {"key": "print_diagnostics", "type": "bool", "default": False,
+             "label": "打印 EKF 诊断信息",
+             "note": "调试时开启，可在 /diagnostics 查看各传感器测量是否被马氏距离"
+                     "阈值拒绝；调通后建议关闭以减少开销"},
             {"key": "odom0_pose_rejection_threshold", "type": "float", "default": 20.0,
              "min": 0.5, "max": 100.0, "step": 0.5,
              "label": "里程计位姿马氏距离阈值",
@@ -580,7 +645,31 @@ SCHEMA = [
             {"key": "lookahead", "type": "float", "default": 0.35,
              "min": 0.15, "max": 0.8, "step": 0.01, "group": "跟随与到站",
              "label": "纯跟踪前视距离（米）",
-             "note": "向前看多远取跟踪点。越大切弯越顺、贴线越松；越小跟线越紧、越容易画龙"},
+             "note": "向前看多远取跟踪点。越大切弯越顺、贴线越松；越小跟线越紧、越容易画龙。"
+                     "当「自适应前视时间」> 0 时本项不生效"},
+            {"key": "lookahead_time", "type": "float", "default": 1.3,
+             "min": 0.0, "max": 5.0, "step": 0.1, "group": "跟随与到站",
+             "label": "自适应前视时间（秒）",
+             "note": "前视距离 = 当前速度 × 该时间，并限制在上下限之间；"
+                     "0 表示关闭自适应，改用固定「纯跟踪前视距离」。建议 1.2~1.5"},
+            {"key": "lookahead_min", "type": "float", "default": 0.40,
+             "min": 0.05, "max": 1.0, "step": 0.01, "group": "跟随与到站",
+             "label": "自适应前视距离下限（米）",
+             "note": "低速/起步时的最小前视距离；建议 0.4 左右，过小容易画龙"},
+            {"key": "lookahead_max", "type": "float", "default": 0.70,
+             "min": 0.05, "max": 2.0, "step": 0.01, "group": "跟随与到站",
+             "label": "自适应前视距离上限（米）",
+             "note": "高速时的最大前视距离；建议 0.6~0.7，过大切内角"},
+            {"key": "steer_gain", "type": "float", "default": 2.0,
+             "min": 0.5, "max": 5.0, "step": 0.05, "group": "跟随与到站",
+             "label": "纯跟踪转向增益",
+             "note": "角速度公式 w = v × 增益 × sin(α) / 前视距离 中的增益；"
+                     "调小（如 1.5~1.8）可减小横向摆动，调大更贴线"},
+            {"key": "pose_filter_alpha", "type": "float", "default": 0.0,
+             "min": 0.0, "max": 1.0, "step": 0.05, "group": "跟随与到站",
+             "label": "位姿低通系数",
+             "note": "对 map→base 位姿做一阶低通（新值占比）；0=关闭（默认），"
+                     "可试 0.2~0.3 减轻 AMCL 位姿跳变对转向的冲击，但会引入少量延迟"},
             {"key": "rotate_threshold", "type": "float", "default": 0.9,
              "min": 0.3, "max": 2.0, "step": 0.05, "group": "跟随与到站",
              "label": "原地转向阈值（弧度）",
@@ -623,6 +712,29 @@ SCHEMA = [
              "min": 1.0, "max": 10.0, "step": 0.5, "group": "前向避障",
              "label": "激光过期判停（秒）",
              "note": "雷达数据缺失/超过该时长未更新则停车等待，不盲走"},
+            {"key": "scan_angle_offset_rad", "type": "float", "default": 0.0,
+             "min": -3.2, "max": 3.2, "step": 0.01, "group": "前向避障",
+             "label": "激光前向角度偏移（弧度）",
+             "note": "雷达 0° 相对车头正前方的偏转（通常等于 lidar.mount_yaw）；"
+                     "让前向避障扇区真正对准车头。默认 0 表示雷达 0° 即车头正前"},
+            {"key": "robot_front_offset", "type": "float", "default": 0.05,
+             "min": -1.0, "max": 1.0, "step": 0.01, "group": "前向避障",
+             "label": "车头前伸补偿（米）",
+             "note": "车头最前端相对雷达测距原点的前伸量；刹车判断的等效距离 = "
+                     "激光测距 − 本项。正値表示车头在雷达前方；默认 0.05 为保守值，"
+                     "请按实车实测调整"},
+            # ---- 安全保护 ----
+            {"key": "max_cross_track_error", "type": "float", "default": 0.25,
+             "min": 0.05, "max": 1.0, "step": 0.01, "group": "安全保护",
+             "label": "最大横向偏离（米）",
+             "note": "行驶中机器人当前位置到路网路径的垂距超过该值即停车并报错，"
+                     "防止 AMCL 跳变/严重走偏后继续行驶；0 表示关闭检查。"
+                     "建议小于走廊半宽减车体半径"},
+            {"key": "tf_stale_sec", "type": "float", "default": 1.0,
+             "min": 0.1, "max": 10.0, "step": 0.1, "group": "安全保护",
+             "label": "定位 TF 过期判停（秒）",
+             "note": "行驶中 map→base_footprint TF 的最新时间戳超过该时长未更新则"
+                     "停车等待定位恢复，避免使用旧位姿盲走；0 表示关闭检查"},
             # ---- 上车接入 ----
             {"key": "on_ramp_max", "type": "float", "default": 0.60,
              "min": 0.2, "max": 1.5, "step": 0.05, "group": "上车接入",
@@ -710,6 +822,8 @@ _CROSS_RULES = (
     ("route", "stop_distance", "<", "slow_distance",
      "减速段被停车段吞掉，slow_distance 完全失效；"
      "配反时小车会从全速直接硬停"),
+    ("route", "lookahead_min", "<=", "lookahead_max",
+     "自适应前视距离下限不能大于上限，否则自适应前视会失效"),
     ("lidar", "angle_crop_min", "<", "angle_crop_max",
      "驱动按闭区间 [起始角, 结束角] 裁剪且不支持跨 0°，起始角更大时"
      "会完全不裁剪、而且不报错。跨 0° 的遮挡段单区间表达不了，"
@@ -1056,6 +1170,15 @@ class ParamsStore:
             "alpha2": f"{amcl}.alpha2",
             "alpha3": f"{amcl}.alpha3",
             "alpha4": f"{amcl}.alpha4",
+            "recovery_alpha_slow": f"{amcl}.recovery_alpha_slow",
+            "recovery_alpha_fast": f"{amcl}.recovery_alpha_fast",
+            "do_beamskip": f"{amcl}.do_beamskip",
+            "beam_skip_distance": f"{amcl}.beam_skip_distance",
+            "beam_skip_error_threshold": f"{amcl}.beam_skip_error_threshold",
+            "beam_skip_threshold": f"{amcl}.beam_skip_threshold",
+            "laser_likelihood_max_dist": f"{amcl}.laser_likelihood_max_dist",
+            "sigma_hit": f"{amcl}.sigma_hit",
+            "max_beams": f"{amcl}.max_beams",
             "controller_frequency": f"{ctrl}.controller_frequency",
             "xy_goal_tolerance": f"{goal}.xy_goal_tolerance",
             "yaw_goal_tolerance": f"{goal}.yaw_goal_tolerance",

@@ -1078,8 +1078,9 @@ class DeliveryServer(Node):
         还有保存并重启按钮，但当前根本没有消费者"的特性，不给提示的话用户
         改完会以为已经生效。
 
-        nav2 / route 不在此列：它们分别只在自由避障导航和轨道路线导航时生效，
-        但两种模式都是常用的，标成"未生效"会造成误导（前端改为显示作用域提示）。
+        nav2 / route 不在此列：nav2 中的 AMCL 参数两种导航模式共用（route 也依赖
+        AMCL 发布 map→odom），route 参数只在轨道路线导航时生效；两种模式都是常用的，
+        标成"未生效"会造成误导（前端改为显示作用域提示）。
         """
         engine = self.state.get("mapping_algorithm", "cartographer")
         ekf_enabled = bool(self.params_store.data.get("ekf", {}).get("enabled"))

@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
   std::string server_ip;
   std::string server_port;
   bool enable_serial_or_network_communication;
+  bool enable_filter = false;
   ldlidar::LDType type_name;
   LaserScanSetting setting;
 	setting.frame_id = "base_laser";
@@ -68,6 +69,7 @@ int main(int argc, char **argv) {
   node->declare_parameter<double>("angle_crop_max", setting.angle_crop_max);
   node->declare_parameter<double>("min_range", setting.min_range);
   node->declare_parameter<double>("max_range", setting.max_range);
+  node->declare_parameter<bool>("enable_filter", false);
 
   // get ros2 param
   node->get_parameter("product_name", product_name);
@@ -84,7 +86,8 @@ int main(int argc, char **argv) {
   node->get_parameter("angle_crop_max", setting.angle_crop_max);
   node->get_parameter("min_range", setting.min_range);
   node->get_parameter("max_range", setting.max_range);
-  
+  node->get_parameter("enable_filter", enable_filter);
+
   node->declare_parameter<std::string>("device_ip", std::string("192.168.1.200"));
   node->declare_parameter<std::string>("difop_ip", std::string("192.168.1.102"));
   node->declare_parameter<std::string>("group_ip", std::string("224.1.1.2"));
@@ -114,6 +117,7 @@ int main(int argc, char **argv) {
   RCLCPP_INFO(node->get_logger(), "<angle_crop_max>: %f", setting.angle_crop_max);
   RCLCPP_INFO(node->get_logger(), "<min_range>: %f", setting.min_range);
   RCLCPP_INFO(node->get_logger(), "<max_range>: %f", setting.max_range);
+  RCLCPP_INFO(node->get_logger(), "<enable_filter>: %s", (enable_filter?"true":"false"));
 
   if (product_name == "LDLiDAR_LD06") {
     type_name = ldlidar::LDType::LD_06;
@@ -134,7 +138,7 @@ int main(int argc, char **argv) {
 
   ldlidarnode->RegisterGetTimestampFunctional(std::bind(&GetSystemTimeStamp)); //   注册时间戳获取函数
 
-  ldlidarnode->EnableFilterAlgorithnmProcess(false);
+  ldlidarnode->EnableFilterAlgorithnmProcess(enable_filter);
 
   if (enable_serial_or_network_communication) {
     if (ldlidarnode->Start(type_name, port_name, serial_port_baudrate, ldlidar::COMM_SERIAL_MODE)) {

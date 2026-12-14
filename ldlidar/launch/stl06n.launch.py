@@ -44,6 +44,7 @@ LIDAR_DEFAULTS = {
     'angle_crop_max': 265.0,
     'min_range': 0.1,
     'max_range': 20.0,
+    'enable_filter': False,          # STL06N NOISE_FILTER；默认关闭，A/B 测试后再开
     # base_link -> laser_link 安装位姿。
     # 注意：历代注释写的是"前方 5cm，上方 15cm"，但代码一直按 (0.15, 0, 0.08)
     # 发布 TF——注释与代码矛盾，以代码实际生效值为准，物理真值请用钢尺实测。
@@ -105,6 +106,7 @@ def _setup(context):
                 'angle_crop_max': float(params['angle_crop_max']),
                 'min_range': float(params['min_range']),
                 'max_range': float(params['max_range']),
+                'enable_filter': bool(params['enable_filter']),
                 # 曾经这里还传过 server_ip / server_port / measure_point_freq：
                 # 前两个对应的驱动声明已被注释掉（网络模式当前不可达），后一个
                 # 驱动只声明/打印、从不使用。传给未声明的参数会被静默忽略，
