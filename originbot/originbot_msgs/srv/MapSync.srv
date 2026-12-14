@@ -1,0 +1,18 @@
+# 地图包同步（车端 <-> 中控）
+#
+# command:
+#   list   列出中控上保存的地图包，结果放在 data_json：
+#          {"current": "site_map", "maps": [{"name": ..., "uploaded_at": ..., ...}]}
+#   upload 把本车 map_name 对应的地图包上传到中控；map_name 为空时报错
+#   pull   从中控拉取 map_name 对应的地图包并覆盖本车；map_name 为空时取 current
+#
+# 一个地图包包含：
+#   map.yaml / map.pgm / stations.json / routes.json / markers.json
+#
+# 上传/拉取在建图、导航或路网跟随运行时会被拒绝，需先停止相关子系统。
+string command
+string map_name
+---
+bool success
+string message
+string data_json

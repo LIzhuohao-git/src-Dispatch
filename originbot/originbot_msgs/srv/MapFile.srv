@@ -1,0 +1,9 @@
+# command: list / open / close
+string command
+string map_name
+---
+string[] map_names
+bool success
+string message
+# 服务端当前打开/上次使用的地图名（list 返回，供前端对齐下拉框选中项）
+string current_map

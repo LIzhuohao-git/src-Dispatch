@@ -1,0 +1,18 @@
+# 中控下发的车队任务：按给定折线行驶，并遵守 permit_index / lease_sec。
+# 路径由中控规划，车端不再重新做 Dijkstra。
+string task_id
+string kind                 # DELIVERY / MOVE
+string phase                # TO_PICKUP / TO_DROPOFF / MOVE
+string goal_station
+string graph_version
+string[] node_names
+float64[] node_x
+float64[] node_y
+float64[] node_s
+float64[] points_x
+float64[] points_y
+int32 permit_index
+float64 lease_sec
+---
+bool accepted
+string message
